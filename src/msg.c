@@ -121,6 +121,7 @@ static void msg_dispose(GObject *o) {
         Shape *s = &g_array_index(m->shapes, Shape, i);
         g_signal_handler_disconnect(s->p, s->s_size);
         g_signal_handler_disconnect(s->p, s->s_cont);
+        g_object_unref(s->p);
     }
     if (m->shapes) g_array_set_size(m->shapes, 0);
     G_OBJECT_CLASS(twv_msg_parent_class)->dispose(o);
@@ -167,6 +168,7 @@ static void on_cont(GdkPaintable *p, TwvMsg *m) { gtk_widget_queue_draw(GTK_WIDG
 
 static void add_shape(TwvMsg *m, GdkPaintable *p) {
     Shape s = {(int)m->text->len, p, 0, 0};
+    g_object_ref(p); /* el emote vive mientras algún mensaje lo use */
     s.s_size = g_signal_connect(p, "invalidate-size", G_CALLBACK(on_size), m);
     s.s_cont = g_signal_connect(p, "invalidate-contents", G_CALLBACK(on_cont), m);
     g_array_append_val(m->shapes, s);
@@ -328,6 +330,7 @@ static void clear_content(TwvMsg *m) {
         Shape *sh = &g_array_index(m->shapes, Shape, i);
         g_signal_handler_disconnect(sh->p, sh->s_size);
         g_signal_handler_disconnect(sh->p, sh->s_cont);
+        g_object_unref(sh->p);
     }
     g_array_set_size(m->shapes, 0);
     for (guint i = 0; i < m->links->len; i++) g_free(g_array_index(m->links, Link, i).url);

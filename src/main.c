@@ -1,5 +1,6 @@
 /* twv — Twitch viewer ligero: video (mpv) | puntos + chat. */
 #include "twv.h"
+#include <malloc.h>
 #include <string.h>
 
 static GtkWindow *win;
@@ -391,7 +392,10 @@ static void activate(GtkApplication *app, gpointer _) {
 }
 
 int main(int argc, char **argv) {
+    mallopt(M_ARENA_MAX, 2); /* menos fragmentación con los hilos de mpv/soup */
     g_setenv("GIO_USE_VFS", "local", TRUE);
+    /* renderer GL: el video ya es OpenGL (GtkGLArea) → sin copia GL→Vulkan y sin cargar el driver Vulkan */
+    g_setenv("GSK_RENDERER", "gl", FALSE);
     if (argc > 1) start_channel = argv[1];
     http_init();
     GtkApplication *app = gtk_application_new("io.github.laopro.twv", G_APPLICATION_NON_UNIQUE);

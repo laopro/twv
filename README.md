@@ -1,6 +1,6 @@
 # twv
 
-Twitch ligero en C/GTK4: video de baja latencia (streamlink → libmpv, vaapi) a un lado y
+Twitch ligero en C/GTK4: video de baja latencia (cliente HLS propio → libmpv, vaapi; streamlink solo de respaldo) a un lado y
 puntos de canal + chat (emotes 7TV/BTTV/FFZ) al otro. Sin servicios en segundo plano: el miner
 de puntos solo corre mientras twv está abierto.
 

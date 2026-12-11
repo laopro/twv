@@ -1,4 +1,4 @@
-/* Video: streamlink (baja latencia) -> libmpv render API en un GtkGLArea. */
+/* Video: HLS propio de baja latencia (hls.c; streamlink de respaldo) -> libmpv render API en un GtkGLArea. */
 #include "twv.h"
 #include <epoxy/egl.h>
 #include <epoxy/gl.h>
@@ -153,7 +153,7 @@ static gboolean ad_clear(gpointer _) {
 /* anuncios: streamlink los salta y el video se queda quieto; avisarlo */
 static void show_ad(int secs) {
     char *t = secs > 0
-        ? g_strdup_printf("📺 Anuncio de Twitch — streamlink lo salta, el video vuelve en ~%d s", secs)
+        ? g_strdup_printf("📺 Anuncio de Twitch — se salta solo, el video vuelve en ~%d s", secs)
         : g_strdup("📺 Esperando que terminen los anuncios de entrada de Twitch…");
     set_status(t);
     g_free(t);
@@ -203,8 +203,63 @@ static void proc_free(gpointer d) {
     g_free(p);
 }
 
+/* ---------- video propio (hls.c); streamlink queda de respaldo ---------- */
+
+static Hls *hls_cur, *hls_old;
+static gboolean use_sl; /* Twitch rechazó el cliente propio: usar streamlink */
+static int hls_tries;
+static void start(const char *q, guint delay_ms);
+static void load_qualities(void);
+static void set_qualities(char **names);
+
+static void hls_stop_all(void) {
+    if (hls_old) { hls_stop(hls_old); hls_old = NULL; }
+    if (hls_cur) { hls_stop(hls_cur); hls_cur = NULL; }
+}
+
+static void on_hls(Hls *h, int kind, int val, const char *msg, gpointer _) {
+    if (h != hls_cur) return;
+    switch (kind) {
+    case HLS_QUALITIES: set_qualities((char **)msg); break;
+    case HLS_READY: {
+        char *u = hls_uri(h);
+        const char *cmd[] = {"loadfile", u, "replace", NULL};
+        mpv_command_async(mpv, 0, cmd);
+        g_free(u);
+        break;
+    }
+    case HLS_AD: show_ad(val); break;
+    case HLS_PREROLL: show_ad(0); break;
+    case HLS_OFFLINE: case HLS_ENDED: {
+        char *t = kind == HLS_OFFLINE ? g_strdup_printf("%s no está en directo", channel)
+                                      : g_strdup("El stream terminó o se cortó — pulsa ⟳ para reconectar");
+        set_status(t);
+        g_free(t);
+        media_set_playing(FALSE);
+        break;
+    }
+    case HLS_ERROR:
+        if (g_getenv("TWV_DEBUG")) g_printerr("[twv] hls: %s\n", msg);
+        if (g_file_test(streamlink_path(), G_FILE_TEST_IS_EXECUTABLE)) {
+            use_sl = TRUE; /* respaldo: lo de siempre */
+            hls_stop_all();
+            start(cur_q, 0);
+            load_qualities();
+        } else set_status(msg);
+        break;
+    }
+}
+
 static void start(const char *q, guint delay_ms) {
     if (!channel) return;
+    if (!use_sl) {
+        gen++;
+        if (hls_old) hls_stop(hls_old);
+        hls_old = hls_cur; /* sigue sonando hasta que la nueva carga */
+        hls_cur = hls_start(channel, q, on_hls, NULL);
+        if (cur_q != q) { g_free(cur_q); cur_q = g_strdup(q); }
+        return;
+    }
     gen++;
     char port[8], url[256];
     int pt = free_port();
@@ -280,10 +335,24 @@ static void qlist_done(GObject *src, GAsyncResult *res, gpointer data) {
         JsonObject *st = json_object_has_member(o, "streams") ? json_object_get_object_member(o, "streams") : NULL;
         if (st) {
             GList *keys = json_object_get_members(st);
-            g_ptr_array_set_size(qids, 0);
-            for (GList *l = keys; l; l = l->next)
-                if (q_rank(l->data) >= 0) g_ptr_array_add(qids, g_strdup(l->data));
+            GPtrArray *a = g_ptr_array_new();
+            for (GList *l = keys; l; l = l->next) g_ptr_array_add(a, l->data);
+            g_ptr_array_add(a, NULL);
+            set_qualities((char **)a->pdata);
+            g_ptr_array_free(a, TRUE);
             g_list_free(keys);
+        }
+    }
+    g_object_unref(jp);
+    g_free(out);
+}
+
+static void set_qualities(char **names) {
+    {
+        {
+            g_ptr_array_set_size(qids, 0);
+            for (char **l = names; *l; l++)
+                if (q_rank(*l) >= 0) g_ptr_array_add(qids, g_strdup(*l));
             g_ptr_array_sort(qids, q_cmp);
             q_updating = TRUE;
             guint n = g_list_model_get_n_items(G_LIST_MODEL(qmodel));
@@ -296,8 +365,6 @@ static void qlist_done(GObject *src, GAsyncResult *res, gpointer data) {
             select_current();
         }
     }
-    g_object_unref(jp);
-    g_free(out);
 }
 
 static void load_qualities(void) {
@@ -324,6 +391,12 @@ static void q_changed(GObject *dd, GParamSpec *ps, gpointer _) {
 
 /* ---------- eventos mpv ---------- */
 
+static void reconnect(void);
+static gboolean reconnect_cb(gpointer _) {
+    reconnect();
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean mpv_events(gpointer _) {
     g_atomic_int_set(&wake_pending, 0);
     while (mpv) {
@@ -333,12 +406,18 @@ static gboolean mpv_events(gpointer _) {
             mpv_event_end_file *ef = ev->data;
             if (ef->reason != MPV_END_FILE_REASON_ERROR && ef->reason != MPV_END_FILE_REASON_EOF)
                 continue;
+            if (!use_sl) {
+                if (hls_alive(hls_cur) && hls_tries++ < 10) g_timeout_add(500, reconnect_cb, NULL);
+                continue;
+            }
             Proc *p = g_hash_table_lookup(procs, GINT_TO_POINTER(gen));
             if (p && p->alive && p->tries++ < 80)
                 g_timeout_add(300, try_load_cb, GINT_TO_POINTER(gen));
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
             Proc *p = g_hash_table_lookup(procs, GINT_TO_POINTER(gen));
             if (p) p->tries = 0;
+            hls_tries = 0;
+            if (hls_old) { hls_stop(hls_old); hls_old = NULL; } /* la calidad nueva ya suena */
             double one = 1;
             mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &one);
             set_status(g_strcmp0(cur_q, "audio_only") ? NULL : "Solo audio");
@@ -613,11 +692,11 @@ GtkWidget *video_new(GtkWindow *win) {
     mpv = mpv_create();
     if (!mpv) g_error("mpv_create falló");
     struct { const char *k, *v; } o[] = {
-        {"vo", "libmpv"}, {"hwdec", "auto-safe"}, {"profile", "low-latency,fast"},
+        {"vo", "libmpv"}, {"hwdec", "vaapi,auto-safe"}, {"profile", "low-latency,fast"},
         {"audio-buffer", "0.1"}, {"vd-lavc-threads", "0"}, {"cache", "yes"},
         {"cache-pause", "yes"}, {"cache-pause-wait", "0.4"}, {"cache-pause-initial", "no"},
-        {"force-seekable", "yes"}, {"demuxer-max-bytes", "64MiB"},
-        {"demuxer-max-back-bytes", "16MiB"}, {"idle", "yes"}, {"keep-open", "no"},
+        {"force-seekable", "yes"}, {"demuxer-max-bytes", "12MiB"},
+        {"demuxer-max-back-bytes", "0"}, {"idle", "yes"}, {"keep-open", "no"},
         {"ytdl", "no"}, {"input-default-bindings", "no"}, {"osc", "no"}, {"osd-level", "0"},
         {"terminal", "no"}, {"audio-client-name", "twv"}, {"title", "twv"},
     };
@@ -627,6 +706,7 @@ GtkWidget *video_new(GtkWindow *win) {
                    ? g_key_file_get_double(cfg(), "video", "volume", NULL) : 80;
     mpv_set_option(mpv, "volume", MPV_FORMAT_DOUBLE, &v);
     mpv_initialize(mpv);
+    hls_register(mpv);
     mpv_set_wakeup_callback(mpv, on_mpv_wakeup, NULL);
 
     glarea = gtk_gl_area_new();
@@ -705,6 +785,7 @@ void video_play(const char *ch) {
     g_free(channel);
     channel = g_ascii_strdown(ch, -1);
     kill_others(-1);
+    hls_stop_all();
     char *pref = g_key_file_get_string(cfg(), "video", "quality", NULL);
     char *chain = g_strdup_printf("%s%s720p60,720p,best", pref ? pref : "", pref ? "," : "");
     g_free(pref);
@@ -712,7 +793,7 @@ void video_play(const char *ch) {
     set_status("Cargando…");
     start(chain, 0);
     g_free(chain);
-    load_qualities();
+    if (use_sl) load_qualities();
     gtk_label_set_text(GTK_LABEL(view_lbl), "");
     gtk_label_set_text(GTK_LABEL(up_lbl), "");
     g_clear_pointer(&started_at, g_date_time_unref);
@@ -735,6 +816,7 @@ void video_shutdown(void) {
         Proc *p = v;
         if (p->alive) g_subprocess_force_exit(p->p);
     }
+    hls_stop_all();
     if (rctx && gtk_widget_get_realized(glarea)) gl_unrealize(GTK_GL_AREA(glarea));
     mpv_terminate_destroy(mpv);
     mpv = NULL;

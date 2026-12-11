@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include "twv.h"
 #include <string.h>
+#include <malloc.h>
 #include <webp/demux.h>
 
 /* ---------- paintable animado ---------- */
@@ -9,20 +10,30 @@
 #define TWV_TYPE_EMOTE (twv_emote_get_type())
 G_DECLARE_FINAL_TYPE(TwvEmote, twv_emote, TWV, EMOTE, GObject)
 
+/* Las animaciones se guardan comprimidas y se decodifica cada cuadro al momento, solo mientras el
+ * emote se ve en pantalla (antes: todos los cuadros en RGBA para siempre → cientos de MB en chats
+ * rápidos). Los emotes que ya no usa ningún mensaje se liberan (ver sweep). */
 struct _TwvEmote {
     GObject parent;
-    GdkTexture **frames;
-    int *ends; /* fin de cada frame en ms */
-    int n, total, cur;
-    int w, h;  /* tamaño lógico */
-    int scale; /* escala de la imagen descargada */
+    GdkTexture *tex; /* cuadro actual */
+    int w, h;        /* tamaño lógico */
+    int scale;       /* escala de la imagen descargada */
     char *url;
     int tries;
+    gboolean anim;
+    GBytes *data;                 /* archivo comprimido (webp/gif animado) */
+    WebPAnimDecoder *wdec;
+    int wts;                      /* timestamp del cuadro actual (webp) */
+    GdkPixbufAnimation *gan;
+    GdkPixbufAnimationIter *git;
+    gint64 next_ms, drawn_ms;
 };
 
 static void emote_snapshot(GdkPaintable *p, GdkSnapshot *s, double w, double h) {
     TwvEmote *e = TWV_EMOTE(p);
-    if (e->n) gdk_paintable_snapshot(GDK_PAINTABLE(e->frames[e->cur]), s, w, h);
+    if (!e->tex) return;
+    e->drawn_ms = g_get_monotonic_time() / 1000;
+    gdk_paintable_snapshot(GDK_PAINTABLE(e->tex), s, w, h);
 }
 static int emote_iw(GdkPaintable *p) { return TWV_EMOTE(p)->w; }
 static int emote_ih(GdkPaintable *p) { return TWV_EMOTE(p)->h; }
@@ -35,23 +46,79 @@ static void emote_iface(GdkPaintableInterface *i) {
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(TwvEmote, twv_emote, G_TYPE_OBJECT,
                               G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, emote_iface))
-static void twv_emote_class_init(TwvEmoteClass *k) {}
+
+static void anim_stop(TwvEmote *e) {
+    if (e->wdec) { WebPAnimDecoderDelete(e->wdec); e->wdec = NULL; }
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    g_clear_object(&e->git);
+    g_clear_object(&e->gan);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    g_clear_pointer(&e->data, g_bytes_unref);
+    e->anim = FALSE;
+}
+static void emote_finalize(GObject *o) {
+    TwvEmote *e = TWV_EMOTE(o);
+    anim_stop(e);
+    g_clear_object(&e->tex);
+    g_free(e->url);
+    G_OBJECT_CLASS(twv_emote_parent_class)->finalize(o);
+}
+static void twv_emote_class_init(TwvEmoteClass *k) { G_OBJECT_CLASS(k)->finalize = emote_finalize; }
 static void twv_emote_init(TwvEmote *e) {}
 
-static GPtrArray *animated; /* emotes con >1 frame */
+static GPtrArray *animated; /* emotes animados vivos (sin ref) */
 static guint anim_timer;
 static gboolean animate = TRUE;
+
+static void set_tex(TwvEmote *e, GdkTexture *t) {
+    gboolean first = !e->tex;
+    if (e->tex) g_object_unref(e->tex);
+    e->tex = t;
+    if (first) {
+        int pw = gdk_texture_get_width(t), ph = gdk_texture_get_height(t);
+        int nw = (pw + e->scale - 1) / e->scale, nh = (ph + e->scale - 1) / e->scale;
+        if (nw != e->w || nh != e->h) {
+            e->w = nw; e->h = nh;
+            gdk_paintable_invalidate_size(GDK_PAINTABLE(e));
+        }
+    }
+    gdk_paintable_invalidate_contents(GDK_PAINTABLE(e));
+}
+
+/* siguiente cuadro; devuelve su duración en ms */
+static int webp_next(TwvEmote *e) {
+    if (!WebPAnimDecoderHasMoreFrames(e->wdec)) { WebPAnimDecoderReset(e->wdec); e->wts = 0; }
+    uint8_t *buf;
+    int ts;
+    if (!WebPAnimDecoderGetNext(e->wdec, &buf, &ts)) return -1;
+    WebPAnimInfo i;
+    WebPAnimDecoderGetInfo(e->wdec, &i);
+    GBytes *b = g_bytes_new(buf, (gsize)i.canvas_width * i.canvas_height * 4);
+    set_tex(e, gdk_memory_texture_new(i.canvas_width, i.canvas_height, GDK_MEMORY_R8G8B8A8, b, i.canvas_width * 4));
+    g_bytes_unref(b);
+    int d = ts - e->wts;
+    e->wts = ts;
+    return d > 10 ? d : 100;
+}
+
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+static int gif_next(TwvEmote *e, gint64 now) {
+    GTimeVal tv = {now / 1000, (now % 1000) * 1000};
+    gdk_pixbuf_animation_iter_advance(e->git, &tv);
+    set_tex(e, gdk_texture_new_for_pixbuf(gdk_pixbuf_animation_iter_get_pixbuf(e->git)));
+    int d = gdk_pixbuf_animation_iter_get_delay_time(e->git);
+    return d > 10 ? d : 100;
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
 
 static gboolean anim_tick(gpointer _) {
     gint64 now = g_get_monotonic_time() / 1000;
     for (guint i = 0; i < animated->len; i++) {
         TwvEmote *e = animated->pdata[i];
-        int t = now % e->total, f = 0;
-        while (f < e->n - 1 && t >= e->ends[f]) f++;
-        if (f != e->cur) {
-            e->cur = f;
-            gdk_paintable_invalidate_contents(GDK_PAINTABLE(e));
-        }
+        if (now < e->next_ms || now - e->drawn_ms > 400) continue; /* no toca o no se ve */
+        int d = e->wdec ? webp_next(e) : gif_next(e, now);
+        if (d < 0) continue;
+        e->next_ms = now - e->next_ms > 200 ? now + d : e->next_ms + d;
     }
     return G_SOURCE_CONTINUE;
 }
@@ -59,104 +126,60 @@ static gboolean anim_tick(gpointer _) {
 void emote_set_animate(gboolean on) {
     animate = on;
     if (on && !anim_timer && animated && animated->len)
-        anim_timer = g_timeout_add(40, anim_tick, NULL);
+        anim_timer = g_timeout_add(30, anim_tick, NULL);
     else if (!on && anim_timer) {
         g_source_remove(anim_timer);
         anim_timer = 0;
     }
 }
 
-static void emote_finish(TwvEmote *e, GPtrArray *tex, GArray *ends) {
-    if (!tex->len) return;
-    e->n = tex->len;
-    e->frames = (GdkTexture **)g_ptr_array_free(tex, FALSE);
-    e->ends = (int *)g_array_free(ends, FALSE);
-    e->total = MAX(e->ends[e->n - 1], 1);
-    e->cur = 0;
-    int pw = gdk_texture_get_width(e->frames[0]), ph = gdk_texture_get_height(e->frames[0]);
-    int nw = (pw + e->scale - 1) / e->scale, nh = (ph + e->scale - 1) / e->scale;
-    gboolean resized = nw != e->w || nh != e->h;
-    e->w = nw; e->h = nh;
-    if (e->n > 1) {
-        if (!animated) animated = g_ptr_array_new();
-        g_ptr_array_add(animated, e);
-        emote_set_animate(animate);
-    }
-    if (resized) gdk_paintable_invalidate_size(GDK_PAINTABLE(e));
-    gdk_paintable_invalidate_contents(GDK_PAINTABLE(e));
+static void anim_start(TwvEmote *e, int first_delay) {
+    e->anim = TRUE;
+    e->next_ms = g_get_monotonic_time() / 1000 + first_delay;
+    if (!animated) animated = g_ptr_array_new();
+    g_ptr_array_add(animated, e);
+    emote_set_animate(animate);
 }
 
-static gboolean decode_webp(TwvEmote *e, const guint8 *d, gsize n) {
+static gboolean decode_webp(TwvEmote *e, GBytes *b) {
+    gsize n;
+    const guint8 *d = g_bytes_get_data(b, &n);
     WebPAnimDecoderOptions opt;
     WebPAnimDecoderOptionsInit(&opt);
     opt.color_mode = MODE_RGBA;
+    opt.use_threads = 0;
     WebPData wd = {d, n};
     WebPAnimDecoder *dec = WebPAnimDecoderNew(&wd, &opt);
     if (!dec) return FALSE;
     WebPAnimInfo info;
     WebPAnimDecoderGetInfo(dec, &info);
-    int w = info.canvas_width, h = info.canvas_height;
-    GPtrArray *tex = g_ptr_array_new();
-    GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
-    while (WebPAnimDecoderHasMoreFrames(dec) && tex->len < 400) {
-        uint8_t *buf;
-        int ts;
-        if (!WebPAnimDecoderGetNext(dec, &buf, &ts)) break;
-        GBytes *b = g_bytes_new(buf, (gsize)w * h * 4);
-        g_ptr_array_add(tex, gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, b, w * 4));
-        g_bytes_unref(b);
-        if (ends->len && ts <= g_array_index(ends, int, ends->len - 1)) ts += 100;
-        g_array_append_val(ends, ts);
-    }
-    WebPAnimDecoderDelete(dec);
-    emote_finish(e, tex, ends);
-    return TRUE;
+    e->wdec = dec;
+    e->data = g_bytes_ref(b);
+    int dl = webp_next(e);
+    if (info.frame_count > 1 && dl > 0) anim_start(e, dl);
+    else anim_stop(e); /* estático: basta con la textura */
+    return e->tex != NULL;
 }
 
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-static void decode_pixbuf(TwvEmote *e, const guint8 *d, gsize n) {
+static void decode_pixbuf(TwvEmote *e, GBytes *b) {
+    gsize n;
+    const guint8 *d = g_bytes_get_data(b, &n);
     GdkPixbufLoader *ld = gdk_pixbuf_loader_new();
-    if (!gdk_pixbuf_loader_write(ld, d, n, NULL) || !gdk_pixbuf_loader_close(ld, NULL)) {
-        g_object_unref(ld);
-        return;
-    }
-    GdkPixbufAnimation *an = gdk_pixbuf_loader_get_animation(ld);
-    GPtrArray *tex = g_ptr_array_new();
-    GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
-    if (!an) goto out;
-    if (gdk_pixbuf_animation_is_static_image(an)) {
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        g_ptr_array_add(tex, gdk_texture_new_for_pixbuf(gdk_pixbuf_animation_get_static_image(an)));
-        G_GNUC_END_IGNORE_DEPRECATIONS
-        int z = 1;
-        g_array_append_val(ends, z);
-    } else {
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        GTimeVal tv = {0, 0};
-        GdkPixbufAnimationIter *it = gdk_pixbuf_animation_get_iter(an, &tv);
-        GdkPixbuf *first = NULL;
-        int t = 0;
-        for (int i = 0; i < 300; i++) {
-            GdkPixbuf *pb = gdk_pixbuf_animation_iter_get_pixbuf(it);
-            if (i && pb == first) break;
-            if (!i) first = pb;
-            GdkPixbuf *cp = gdk_pixbuf_copy(pb);
-            g_ptr_array_add(tex, gdk_texture_new_for_pixbuf(cp));
-            g_object_unref(cp);
-            int dl = gdk_pixbuf_animation_iter_get_delay_time(it);
-            if (dl <= 0) break;
-            t += MAX(dl, 20);
-            g_array_append_val(ends, t);
-            tv.tv_sec = t / 1000;
-            tv.tv_usec = (t % 1000) * 1000;
-            gdk_pixbuf_animation_iter_advance(it, &tv);
+    if (gdk_pixbuf_loader_write(ld, d, n, NULL) && gdk_pixbuf_loader_close(ld, NULL)) {
+        GdkPixbufAnimation *an = gdk_pixbuf_loader_get_animation(ld);
+        if (an && gdk_pixbuf_animation_is_static_image(an))
+            set_tex(e, gdk_texture_new_for_pixbuf(gdk_pixbuf_animation_get_static_image(an)));
+        else if (an) {
+            gint64 now = g_get_monotonic_time() / 1000;
+            GTimeVal tv = {now / 1000, (now % 1000) * 1000};
+            e->gan = g_object_ref(an);
+            e->git = gdk_pixbuf_animation_get_iter(an, &tv);
+            set_tex(e, gdk_texture_new_for_pixbuf(gdk_pixbuf_animation_iter_get_pixbuf(e->git)));
+            int dl = gdk_pixbuf_animation_iter_get_delay_time(e->git);
+            if (dl > 0) anim_start(e, dl);
         }
-        if (ends->len < tex->len) { t += 100; g_array_append_val(ends, t); }
-        g_object_unref(it);
-        G_GNUC_END_IGNORE_DEPRECATIONS
     }
-out:
-    emote_finish(e, tex, ends);
     g_object_unref(ld);
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
@@ -173,22 +196,15 @@ static void emote_loaded(GBytes *b, gpointer p) {
     if (b) {
         gsize n;
         const guint8 *d = g_bytes_get_data(b, &n);
-        if (n > 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) decode_webp(e, d, n);
+        if (n > 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) decode_webp(e, b);
         else if (n > 4 && memcmp(d, "GIF8", 4) != 0) {
-            /* PNG/JPEG: decodificador propio de GTK (no depende de loaders del sistema) */
-            GdkTexture *t = gdk_texture_new_from_bytes(b, NULL);
-            if (t) {
-                GPtrArray *tex = g_ptr_array_new();
-                GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
-                int z = 1;
-                g_ptr_array_add(tex, t);
-                g_array_append_val(ends, z);
-                emote_finish(e, tex, ends);
-            } else decode_pixbuf(e, d, n);
-        } else decode_pixbuf(e, d, n);
+            GdkTexture *t = gdk_texture_new_from_bytes(b, NULL); /* PNG/JPEG */
+            if (t) set_tex(e, t);
+            else decode_pixbuf(e, b);
+        } else decode_pixbuf(e, b);
     }
     /* falló la descarga o la imagen: reintentar (3 s, 10 s, 30 s) en vez de dejar el hueco vacío */
-    if (!e->n && e->tries < 3) {
+    if (!e->tex && e->tries < 3) {
         static const int wait[] = {3, 10, 30};
         g_timeout_add_seconds(wait[e->tries++], emote_retry, e);
         return;
@@ -198,8 +214,29 @@ static void emote_loaded(GBytes *b, gpointer p) {
 
 static GHashTable *paint_cache; /* url -> TwvEmote */
 
+/* Libera los emotes que ya no usa ningún mensaje (solo los tiene la caché). Si vuelven a salir,
+ * se cargan de la caché HTTP en disco. */
+static gboolean sweep(gpointer _) {
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, paint_cache);
+    while (g_hash_table_iter_next(&it, &k, &v))
+        if (G_OBJECT(v)->ref_count == 1) {
+            if (TWV_EMOTE(v)->anim) g_ptr_array_remove_fast(animated, v);
+            g_hash_table_iter_remove(&it);
+        }
+    if (animated && !animated->len && anim_timer) { g_source_remove(anim_timer); anim_timer = 0; }
+    malloc_trim(0); /* devolver al sistema la memoria liberada */
+    if (g_getenv("TWV_DEBUG"))
+        g_printerr("[twv] emotes en memoria: %u (animados %u)\n", g_hash_table_size(paint_cache), animated ? animated->len : 0);
+    return G_SOURCE_CONTINUE;
+}
+
 GdkPaintable *emote_get(const char *url, int w, int h) {
-    if (!paint_cache) paint_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    if (!paint_cache) {
+        paint_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+        g_timeout_add_seconds(30, sweep, NULL);
+    }
     TwvEmote *e = g_hash_table_lookup(paint_cache, url);
     if (e) return GDK_PAINTABLE(e);
     e = g_object_new(TWV_TYPE_EMOTE, NULL);

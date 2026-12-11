@@ -105,3 +105,15 @@ void video_set_paused(gboolean p);
 void app_switch_channel(const char *channel);
 GtkWindow *app_window(void);
 void app_set_chat_visible(gboolean v);
+
+/* hls.c — cliente HLS de Twitch (baja latencia) que alimenta a mpv sin streamlink */
+typedef struct Hls Hls;
+enum { HLS_QUALITIES, HLS_PICKED, HLS_READY, HLS_AD, HLS_PREROLL, HLS_OFFLINE, HLS_ENDED, HLS_ERROR };
+typedef void (*HlsCb)(Hls *h, int kind, int val, const char *msg, gpointer ud);
+struct mpv_handle;
+void hls_register(struct mpv_handle *mpv);
+Hls *hls_start(const char *channel, const char *quality_chain, HlsCb cb, gpointer ud);
+void hls_stop(Hls *h);
+void hls_unref(Hls *h);
+char *hls_uri(Hls *h);
+gboolean hls_alive(Hls *h);

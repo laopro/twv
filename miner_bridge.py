@@ -10,11 +10,29 @@ import re
 import sys
 import threading
 import time
+import types
 
 MINER = os.path.expanduser("~/.local/share/twitch-miner")
 STATE = os.environ.get("TWV_STATE", MINER)      # cookies/ vive aquí
 SRC = os.environ.get("TWV_MINER_SRC", MINER)    # código de TwitchChannelPointsMiner
 sys.path.insert(0, SRC)
+
+
+# Módulos que el miner importa pero twv no usa (chat IRC del miner apagado, login por navegador,
+# emojis en sus logs): stubs vacíos para no cargarlos (~6 MB menos de RAM).
+class _Stub(types.ModuleType):
+    def __getattr__(self, k):
+        if k.startswith("__"):
+            raise AttributeError(k)
+        return type(k, (), {"__init__": lambda self, *a, **kw: None})
+
+
+for _m in ("irc", "irc.bot", "irc.client", "irc.connection", "irc.events", "irc.strings",
+           "seleniumwire", "selenium", "undetected_chromedriver"):
+    sys.modules.setdefault(_m, _Stub(_m))
+_emoji = types.ModuleType("emoji")
+_emoji.emojize = lambda s, *a, **kw: s
+sys.modules.setdefault("emoji", _emoji)
 os.makedirs(STATE, exist_ok=True)
 os.chdir(STATE)
 
