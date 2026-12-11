@@ -1,0 +1,107 @@
+#pragma once
+#include <gtk/gtk.h>
+#include <libsoup/soup.h>
+#include <json-glib/json-glib.h>
+
+#define TV_CLIENT_ID "ue6666qo983tsx6so1t0vnawi233wa"
+#define TWV_SCOPES "channel_read chat:read chat:edit user_blocks_edit user_blocks_read " \
+                   "user_follows_edit user_read user:read:follows"
+#define MINER_DIR  ".local/share/twitch-miner"
+
+/* ---- util.c ---- */
+typedef struct {
+    char *login, *user_id, *token, *scopes;
+} Auth;
+extern Auth auth;
+extern SoupSession *http;
+extern int ui_scale; /* 1 o 2: resolución de emotes */
+
+typedef void (*JsonCb)(JsonNode *root, guint status, gpointer ud);
+typedef void (*BytesCb)(GBytes *bytes, gpointer ud);
+void http_init(void);
+void http_shutdown(void);
+enum { AUTH_NONE, AUTH_HELIX, AUTH_OAUTH, HTTP_FRESH = 0x100 /* | modo: sin caché */ };
+void http_json(const char *method, const char *url, int auth_mode, const char *form,
+               JsonCb cb, gpointer ud);
+void http_bytes(const char *url, BytesCb cb, gpointer ud);
+char *cfg_file(const char *name);
+GKeyFile *cfg(void);
+void cfg_save(void);
+gboolean auth_load(void);
+gboolean auth_can_send(void);
+void auth_login(GtkWindow *parent, GCallback done, gpointer ud);
+void open_url(GtkWidget *w, const char *url);
+const char *jstr(JsonObject *o, const char *k);
+JsonArray *jarr(JsonObject *o, const char *k);
+JsonObject *jobj(JsonObject *o, const char *k);
+char *fmt_points(long n);
+GSubprocess *spawn(GSubprocessFlags flags, GError **err, const char *arg0, ...) G_GNUC_NULL_TERMINATED;
+int free_port(void);
+const char *state_dir(void);
+char *state_path(const char *rel);
+const char *data_dir(void);
+char *python_path(void);
+char *cookie_path(const char *login);
+const char *streamlink_path(void);
+gboolean deps_ready(void);
+
+/* ---- emote.c ---- */
+GdkPaintable *emote_get(const char *url, int w_hint, int h_hint);
+void emotes_global(void);
+void emotes_channel(const char *room_id);
+typedef struct { const char *url; int w, h; } EmoteRef;
+gboolean emote_lookup(const char *name, EmoteRef *out);
+const char *badge_url(const char *set, const char *ver);
+void emote_set_animate(gboolean on);
+void emote_set_provider(int p, gboolean on); /* 0 7TV, 1 BTTV, 2 FFZ */
+/* added: NULL en la primera carga del canal; en recargas, nombres nuevos separados por espacio */
+void emotes_on_loaded(void (*cb)(int n7tv, int nbttv, int nffz, const char *added));
+
+/* ---- msg.c (widget de un mensaje) ---- */
+#define TWV_TYPE_MSG (twv_msg_get_type())
+G_DECLARE_FINAL_TYPE(TwvMsg, twv_msg, TWV, MSG, GtkWidget)
+typedef struct {
+    const char *text;        /* mensaje */
+    const char *emotes_tag;  /* tag "emotes" de IRC */
+    const char *badges_tag;
+    const char *name;        /* display-name */
+    const char *color;       /* #rrggbb o NULL */
+    const char *system;      /* texto de sistema (subs, etc.) o NULL */
+    gboolean action, highlight, notice;
+} MsgSpec;
+GtkWidget *twv_msg_new(const MsgSpec *s);
+void twv_msg_set_deleted(TwvMsg *m);
+const char *twv_msg_link_at(TwvMsg *m, double x, double y);
+void twv_msg_rebuild(TwvMsg *m);
+
+/* ---- chat.c ---- */
+GtkWidget *chat_new(void);
+void chat_join(const char *channel);
+void chat_relogin(void);
+void chat_notice(const char *t);
+void chat_rebuild_all(void);
+void chat_add_spec(const MsgSpec *s);
+
+/* ---- video.c ---- */
+GtkWidget *video_new(GtkWindow *win);
+void video_play(const char *channel);
+void video_shutdown(void);
+void video_toggle_fullscreen(void);
+
+/* ---- points.c ---- */
+GtkWidget *points_new(void);
+void points_start(const char *channel);
+void points_stop(void);
+
+/* ---- media.c ---- */
+void media_init(GtkApplication *a);
+void media_set_playing(gboolean p);
+void media_set_info(const char *channel, const char *stream_title);
+void media_set_window(GtkWindow *w);
+void media_shutdown(void);
+void video_set_paused(gboolean p);
+
+/* ---- main.c ---- */
+void app_switch_channel(const char *channel);
+GtkWindow *app_window(void);
+void app_set_chat_visible(gboolean v);

@@ -1,0 +1,571 @@
+/* Emotes (Twitch/7TV/BTTV/FFZ) y badges: registro, descarga y animación. */
+#include <stdlib.h>
+#include "twv.h"
+#include <string.h>
+#include <webp/demux.h>
+
+/* ---------- paintable animado ---------- */
+
+#define TWV_TYPE_EMOTE (twv_emote_get_type())
+G_DECLARE_FINAL_TYPE(TwvEmote, twv_emote, TWV, EMOTE, GObject)
+
+struct _TwvEmote {
+    GObject parent;
+    GdkTexture **frames;
+    int *ends; /* fin de cada frame en ms */
+    int n, total, cur;
+    int w, h;  /* tamaño lógico */
+    int scale; /* escala de la imagen descargada */
+    char *url;
+    int tries;
+};
+
+static void emote_snapshot(GdkPaintable *p, GdkSnapshot *s, double w, double h) {
+    TwvEmote *e = TWV_EMOTE(p);
+    if (e->n) gdk_paintable_snapshot(GDK_PAINTABLE(e->frames[e->cur]), s, w, h);
+}
+static int emote_iw(GdkPaintable *p) { return TWV_EMOTE(p)->w; }
+static int emote_ih(GdkPaintable *p) { return TWV_EMOTE(p)->h; }
+
+static void emote_iface(GdkPaintableInterface *i) {
+    i->snapshot = emote_snapshot;
+    i->get_intrinsic_width = emote_iw;
+    i->get_intrinsic_height = emote_ih;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TwvEmote, twv_emote, G_TYPE_OBJECT,
+                              G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, emote_iface))
+static void twv_emote_class_init(TwvEmoteClass *k) {}
+static void twv_emote_init(TwvEmote *e) {}
+
+static GPtrArray *animated; /* emotes con >1 frame */
+static guint anim_timer;
+static gboolean animate = TRUE;
+
+static gboolean anim_tick(gpointer _) {
+    gint64 now = g_get_monotonic_time() / 1000;
+    for (guint i = 0; i < animated->len; i++) {
+        TwvEmote *e = animated->pdata[i];
+        int t = now % e->total, f = 0;
+        while (f < e->n - 1 && t >= e->ends[f]) f++;
+        if (f != e->cur) {
+            e->cur = f;
+            gdk_paintable_invalidate_contents(GDK_PAINTABLE(e));
+        }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void emote_set_animate(gboolean on) {
+    animate = on;
+    if (on && !anim_timer && animated && animated->len)
+        anim_timer = g_timeout_add(40, anim_tick, NULL);
+    else if (!on && anim_timer) {
+        g_source_remove(anim_timer);
+        anim_timer = 0;
+    }
+}
+
+static void emote_finish(TwvEmote *e, GPtrArray *tex, GArray *ends) {
+    if (!tex->len) return;
+    e->n = tex->len;
+    e->frames = (GdkTexture **)g_ptr_array_free(tex, FALSE);
+    e->ends = (int *)g_array_free(ends, FALSE);
+    e->total = MAX(e->ends[e->n - 1], 1);
+    e->cur = 0;
+    int pw = gdk_texture_get_width(e->frames[0]), ph = gdk_texture_get_height(e->frames[0]);
+    int nw = (pw + e->scale - 1) / e->scale, nh = (ph + e->scale - 1) / e->scale;
+    gboolean resized = nw != e->w || nh != e->h;
+    e->w = nw; e->h = nh;
+    if (e->n > 1) {
+        if (!animated) animated = g_ptr_array_new();
+        g_ptr_array_add(animated, e);
+        emote_set_animate(animate);
+    }
+    if (resized) gdk_paintable_invalidate_size(GDK_PAINTABLE(e));
+    gdk_paintable_invalidate_contents(GDK_PAINTABLE(e));
+}
+
+static gboolean decode_webp(TwvEmote *e, const guint8 *d, gsize n) {
+    WebPAnimDecoderOptions opt;
+    WebPAnimDecoderOptionsInit(&opt);
+    opt.color_mode = MODE_RGBA;
+    WebPData wd = {d, n};
+    WebPAnimDecoder *dec = WebPAnimDecoderNew(&wd, &opt);
+    if (!dec) return FALSE;
+    WebPAnimInfo info;
+    WebPAnimDecoderGetInfo(dec, &info);
+    int w = info.canvas_width, h = info.canvas_height;
+    GPtrArray *tex = g_ptr_array_new();
+    GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
+    while (WebPAnimDecoderHasMoreFrames(dec) && tex->len < 400) {
+        uint8_t *buf;
+        int ts;
+        if (!WebPAnimDecoderGetNext(dec, &buf, &ts)) break;
+        GBytes *b = g_bytes_new(buf, (gsize)w * h * 4);
+        g_ptr_array_add(tex, gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, b, w * 4));
+        g_bytes_unref(b);
+        if (ends->len && ts <= g_array_index(ends, int, ends->len - 1)) ts += 100;
+        g_array_append_val(ends, ts);
+    }
+    WebPAnimDecoderDelete(dec);
+    emote_finish(e, tex, ends);
+    return TRUE;
+}
+
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+static void decode_pixbuf(TwvEmote *e, const guint8 *d, gsize n) {
+    GdkPixbufLoader *ld = gdk_pixbuf_loader_new();
+    if (!gdk_pixbuf_loader_write(ld, d, n, NULL) || !gdk_pixbuf_loader_close(ld, NULL)) {
+        g_object_unref(ld);
+        return;
+    }
+    GdkPixbufAnimation *an = gdk_pixbuf_loader_get_animation(ld);
+    GPtrArray *tex = g_ptr_array_new();
+    GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
+    if (!an) goto out;
+    if (gdk_pixbuf_animation_is_static_image(an)) {
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        g_ptr_array_add(tex, gdk_texture_new_for_pixbuf(gdk_pixbuf_animation_get_static_image(an)));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        int z = 1;
+        g_array_append_val(ends, z);
+    } else {
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        GTimeVal tv = {0, 0};
+        GdkPixbufAnimationIter *it = gdk_pixbuf_animation_get_iter(an, &tv);
+        GdkPixbuf *first = NULL;
+        int t = 0;
+        for (int i = 0; i < 300; i++) {
+            GdkPixbuf *pb = gdk_pixbuf_animation_iter_get_pixbuf(it);
+            if (i && pb == first) break;
+            if (!i) first = pb;
+            GdkPixbuf *cp = gdk_pixbuf_copy(pb);
+            g_ptr_array_add(tex, gdk_texture_new_for_pixbuf(cp));
+            g_object_unref(cp);
+            int dl = gdk_pixbuf_animation_iter_get_delay_time(it);
+            if (dl <= 0) break;
+            t += MAX(dl, 20);
+            g_array_append_val(ends, t);
+            tv.tv_sec = t / 1000;
+            tv.tv_usec = (t % 1000) * 1000;
+            gdk_pixbuf_animation_iter_advance(it, &tv);
+        }
+        if (ends->len < tex->len) { t += 100; g_array_append_val(ends, t); }
+        g_object_unref(it);
+        G_GNUC_END_IGNORE_DEPRECATIONS
+    }
+out:
+    emote_finish(e, tex, ends);
+    g_object_unref(ld);
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+
+static void emote_loaded(GBytes *b, gpointer p);
+static gboolean emote_retry(gpointer p) {
+    TwvEmote *e = p;
+    http_bytes(e->url, emote_loaded, e); /* conserva la referencia */
+    return G_SOURCE_REMOVE;
+}
+
+static void emote_loaded(GBytes *b, gpointer p) {
+    TwvEmote *e = p;
+    if (b) {
+        gsize n;
+        const guint8 *d = g_bytes_get_data(b, &n);
+        if (n > 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) decode_webp(e, d, n);
+        else if (n > 4 && memcmp(d, "GIF8", 4) != 0) {
+            /* PNG/JPEG: decodificador propio de GTK (no depende de loaders del sistema) */
+            GdkTexture *t = gdk_texture_new_from_bytes(b, NULL);
+            if (t) {
+                GPtrArray *tex = g_ptr_array_new();
+                GArray *ends = g_array_new(FALSE, FALSE, sizeof(int));
+                int z = 1;
+                g_ptr_array_add(tex, t);
+                g_array_append_val(ends, z);
+                emote_finish(e, tex, ends);
+            } else decode_pixbuf(e, d, n);
+        } else decode_pixbuf(e, d, n);
+    }
+    /* falló la descarga o la imagen: reintentar (3 s, 10 s, 30 s) en vez de dejar el hueco vacío */
+    if (!e->n && e->tries < 3) {
+        static const int wait[] = {3, 10, 30};
+        g_timeout_add_seconds(wait[e->tries++], emote_retry, e);
+        return;
+    }
+    g_object_unref(e);
+}
+
+static GHashTable *paint_cache; /* url -> TwvEmote */
+
+GdkPaintable *emote_get(const char *url, int w, int h) {
+    if (!paint_cache) paint_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    TwvEmote *e = g_hash_table_lookup(paint_cache, url);
+    if (e) return GDK_PAINTABLE(e);
+    e = g_object_new(TWV_TYPE_EMOTE, NULL);
+    e->w = w > 0 ? w : 28;
+    e->h = h > 0 ? h : 28;
+    e->url = g_strdup(url);
+    e->scale = (strstr(url, "/2.0") || strstr(url, "2x.") || strstr(url, "/2x") ||
+                g_str_has_suffix(url, "/2")) ? 2 : 1;
+    g_hash_table_insert(paint_cache, g_strdup(url), e);
+    http_bytes(url, emote_loaded, g_object_ref(e));
+    return GDK_PAINTABLE(e);
+}
+
+/* ---------- registro de emotes de terceros ---------- */
+
+typedef struct { char *url; int w, h, prio; } Ent;
+static void ent_free(gpointer p) { Ent *e = p; g_free(e->url); g_free(e); }
+static GHashTable *glob, *chan;
+static char *chan_room;
+
+static void reg(GHashTable *t, const char *name, char *url, int w, int h, int prio) {
+    if (!name || !url) { g_free(url); return; }
+    Ent *old = g_hash_table_lookup(t, name);
+    if (old && old->prio >= prio) { g_free(url); return; }
+    Ent *e = g_new(Ent, 1);
+    e->url = url; e->w = w; e->h = h; e->prio = prio;
+    g_hash_table_replace(t, g_strdup(name), e);
+}
+
+static int prov(int prio) { return prio % 10 == 0 ? 0 : prio % 10 == 9 ? 1 : 2; } /* 0 7TV, 1 BTTV, 2 FFZ */
+static gboolean prov_on[3] = {TRUE, TRUE, TRUE};
+void emote_set_provider(int p, gboolean on) { if (p >= 0 && p < 3) prov_on[p] = on; }
+
+gboolean emote_lookup(const char *name, EmoteRef *out) {
+    Ent *e = chan ? g_hash_table_lookup(chan, name) : NULL;
+    if (e && !prov_on[prov(e->prio)]) e = NULL;
+    if (!e && glob) e = g_hash_table_lookup(glob, name);
+    if (!e || !prov_on[prov(e->prio)]) return FALSE;
+    out->url = e->url; out->w = e->w; out->h = e->h;
+    return TRUE;
+}
+
+static const char *sx(void) { return ui_scale > 1 ? "2x" : "1x"; }
+
+static void seventv_list(GHashTable *t, JsonArray *a, int prio) {
+    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+        JsonObject *o = json_array_get_object_element(a, i);
+        JsonObject *d = jobj(o, "data");
+        JsonObject *host = d ? jobj(d, "host") : NULL;
+        const char *u = jstr(host, "url");
+        if (!u) continue;
+        int w = 0, h = 0;
+        JsonArray *files = jarr(host, "files");
+        for (guint j = 0; files && j < json_array_get_length(files); j++) {
+            JsonObject *f = json_array_get_object_element(files, j);
+            if (g_strcmp0(jstr(f, "name"), "1x.webp") == 0) {
+                w = json_object_get_int_member_with_default(f, "width", 0);
+                h = json_object_get_int_member_with_default(f, "height", 0);
+            }
+        }
+        reg(t, jstr(o, "name"), g_strdup_printf("https:%s/%s.webp", u, sx()), w, h, prio);
+    }
+}
+
+/* Carga de emotes del canal. Las recargas arman una tabla nueva y solo la cambian si todo llegó bien,
+ * así nunca se pierden emotes por un fallo de red. ud de los callbacks: NULL = globales,
+ * si no GUINT_TO_POINTER(generación) para descartar respuestas de un canal o recarga anterior. */
+static struct { GHashTable *t; guint gen; int pending, count[3]; gboolean ok, refresh; } ld;
+static void (*loaded_cb)(int n7, int nb, int nf, const char *added);
+void emotes_on_loaded(void (*cb)(int, int, int, const char *)) { loaded_cb = cb; }
+
+static char *stv_set, *stv_user; /* ids de 7TV del canal, para escuchar sus cambios */
+static void ev_connect(void);
+
+static gboolean ld_mine(gpointer ud) { return ud && GPOINTER_TO_UINT(ud) == ld.gen && ld.t; }
+static gboolean net_failed(JsonNode *r, guint st) { return st == 0 || st >= 500 || (!r && st == 200); }
+
+static void ld_done(void) {
+    if (--ld.pending) return;
+    GHashTable *t = ld.t;
+    ld.t = NULL;
+    if (!ld.refresh && g_getenv("TWV_TEST_DROP")) g_hash_table_remove(t, g_getenv("TWV_TEST_DROP"));
+    if (!ld.ok && ld.refresh) { g_hash_table_destroy(t); return; } /* se queda la tabla actual */
+    GString *added = NULL;
+    gboolean changed = !ld.refresh;
+    if (ld.refresh) {
+        added = g_string_new(NULL);
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, t);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            Ent *o = chan ? g_hash_table_lookup(chan, k) : NULL;
+            if (!o) {
+                if (added->len < 300) g_string_append_printf(added, "%s%s", added->len ? " " : "", (char *)k);
+                changed = TRUE;
+            } else if (strcmp(o->url, ((Ent *)v)->url)) changed = TRUE;
+        }
+        if (!chan || g_hash_table_size(chan) != g_hash_table_size(t)) changed = TRUE;
+    }
+    if (changed) {
+        if (chan) g_hash_table_destroy(chan);
+        chan = t;
+        if (loaded_cb) loaded_cb(ld.count[0], ld.count[1], ld.count[2], added ? added->str : NULL);
+    } else g_hash_table_destroy(t);
+    if (added) g_string_free(added, TRUE);
+    ev_connect();
+}
+
+static void on_7tv(JsonNode *r, guint st, gpointer ud) {
+    if (!ud) {
+        if (r && JSON_NODE_HOLDS_OBJECT(r)) seventv_list(glob, jarr(json_node_get_object(r), "emotes"), 10);
+        return;
+    }
+    if (!ld_mine(ud)) return;
+    if (net_failed(r, st)) ld.ok = FALSE;
+    else if (r && JSON_NODE_HOLDS_OBJECT(r) && st == 200) {
+        JsonObject *o = json_node_get_object(r);
+        JsonObject *set = json_object_has_member(o, "emote_set") &&
+                          JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "emote_set"))
+                              ? jobj(o, "emote_set") : NULL;
+        JsonObject *user = json_object_has_member(o, "user") &&
+                           JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "user"))
+                               ? jobj(o, "user") : NULL;
+        g_free(stv_set); stv_set = g_strdup(jstr(set, "id"));
+        g_free(stv_user); stv_user = g_strdup(jstr(user, "id"));
+        if (set) {
+            JsonArray *ea = jarr(set, "emotes");
+            seventv_list(ld.t, ea, 30);
+            ld.count[0] = ea ? json_array_get_length(ea) : 0;
+        }
+    }
+    ld_done();
+}
+
+static void bttv_list(GHashTable *t, JsonArray *a, int prio) {
+    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+        JsonObject *o = json_array_get_object_element(a, i);
+        reg(t, jstr(o, "code"),
+            g_strdup_printf("https://cdn.betterttv.net/emote/%s/%s.webp", jstr(o, "id"), sx()), 0,
+            28, prio);
+    }
+}
+
+static void on_bttv(JsonNode *r, guint st, gpointer ud) {
+    if (!ud) {
+        if (r && JSON_NODE_HOLDS_ARRAY(r)) bttv_list(glob, json_node_get_array(r), 9);
+        return;
+    }
+    if (!ld_mine(ud)) return;
+    if (net_failed(r, st)) ld.ok = FALSE;
+    else if (r && JSON_NODE_HOLDS_OBJECT(r) && st == 200) {
+        JsonObject *o = json_node_get_object(r);
+        JsonArray *c1 = jarr(o, "channelEmotes"), *c2 = jarr(o, "sharedEmotes");
+        bttv_list(ld.t, c1, 29);
+        bttv_list(ld.t, c2, 29);
+        ld.count[1] = (c1 ? json_array_get_length(c1) : 0) + (c2 ? json_array_get_length(c2) : 0);
+    }
+    ld_done();
+}
+
+static void ffz_list(GHashTable *t, JsonArray *a, int prio) {
+    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+        JsonObject *o = json_array_get_object_element(a, i);
+        JsonObject *im = jobj(o, "images");
+        const char *u = jstr(im, ui_scale > 1 ? "2x" : "1x");
+        if (!u) u = jstr(im, "1x");
+        if (u) reg(t, jstr(o, "code"), g_strdup(u), 0, 28, prio);
+    }
+}
+
+static void on_ffz(JsonNode *r, guint st, gpointer ud) {
+    if (!ud) {
+        if (r && JSON_NODE_HOLDS_ARRAY(r)) ffz_list(glob, json_node_get_array(r), 8);
+        return;
+    }
+    if (!ld_mine(ud)) return;
+    if (net_failed(r, st)) ld.ok = FALSE;
+    else if (r && JSON_NODE_HOLDS_ARRAY(r) && st == 200) {
+        ffz_list(ld.t, json_node_get_array(r), 28);
+        ld.count[2] = json_array_get_length(json_node_get_array(r));
+    }
+    ld_done();
+}
+
+static void chan_fetch(gboolean refresh) {
+    if (!chan_room) return;
+    if (ld.t) g_hash_table_destroy(ld.t);
+    ld.t = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, ent_free);
+    ld.gen++;
+    ld.pending = 3;
+    ld.ok = TRUE;
+    ld.refresh = refresh;
+    ld.count[0] = ld.count[1] = ld.count[2] = 0;
+    gpointer g = GUINT_TO_POINTER(ld.gen);
+    int mode = AUTH_NONE | (refresh ? HTTP_FRESH : 0);
+    char *u;
+    u = g_strdup_printf("https://7tv.io/v3/users/twitch/%s", chan_room);
+    http_json("GET", u, mode, NULL, on_7tv, g); g_free(u);
+    u = g_strdup_printf("https://api.betterttv.net/3/cached/users/twitch/%s", chan_room);
+    http_json("GET", u, mode, NULL, on_bttv, g); g_free(u);
+    u = g_strdup_printf("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/%s", chan_room);
+    http_json("GET", u, mode, NULL, on_ffz, g); g_free(u);
+}
+
+/* ---------- emotes nuevos en vivo ----------
+ * 7TV avisa al instante por su EventAPI (lo mismo que usa Chatterino7) cuando el canal agrega,
+ * quita o renombra un emote o cambia de set. BTTV/FFZ (y por si se pierde un aviso) se revisan cada 5 min. */
+static SoupWebsocketConnection *ev;
+static char *ev_for;           /* set al que está suscrita la conexión */
+static guint ev_retry_src, refresh_src, poll_src;
+
+static gboolean refresh_now(gpointer _) {
+    refresh_src = 0;
+    chan_fetch(TRUE);
+    return G_SOURCE_REMOVE;
+}
+static void refresh_soon(guint ms) {
+    if (refresh_src) g_source_remove(refresh_src);
+    refresh_src = g_timeout_add(ms, refresh_now, NULL);
+}
+static gboolean poll_tick(gpointer _) {
+    if (!refresh_src) refresh_soon(10);
+    return G_SOURCE_CONTINUE;
+}
+
+static void ev_sub(const char *type, const char *id) {
+    if (!id) return;
+    char *j = g_strdup_printf("{\"op\":35,\"d\":{\"type\":\"%s\",\"condition\":{\"object_id\":\"%s\"}}}", type, id);
+    soup_websocket_connection_send_text(ev, j);
+    g_free(j);
+}
+
+static void ev_close(void) {
+    if (ev_retry_src) { g_source_remove(ev_retry_src); ev_retry_src = 0; }
+    if (ev) {
+        g_signal_handlers_disconnect_matched(ev, G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, &ev);
+        if (soup_websocket_connection_get_state(ev) == SOUP_WEBSOCKET_STATE_OPEN)
+            soup_websocket_connection_close(ev, SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
+        g_clear_object(&ev);
+    }
+    g_clear_pointer(&ev_for, g_free);
+}
+
+static gboolean ev_retry(gpointer _) {
+    ev_retry_src = 0;
+    ev_connect();
+    refresh_soon(500); /* lo que haya cambiado mientras no hubo conexión */
+    return G_SOURCE_REMOVE;
+}
+
+static void ev_message(SoupWebsocketConnection *c, int type, GBytes *msg, gpointer _) {
+    gsize n;
+    const char *d = g_bytes_get_data(msg, &n);
+    JsonParser *jp = json_parser_new();
+    if (json_parser_load_from_data(jp, d, n, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(jp))) {
+        JsonObject *o = json_node_get_object(json_parser_get_root(jp));
+        int op = json_object_get_int_member_with_default(o, "op", -1);
+        if (g_getenv("TWV_DEBUG") && op != 2) g_printerr("[twv] 7TV EventAPI op=%d %.160s\n", op, d);
+        if (op == 1) { /* hello */
+            ev_sub("emote_set.update", stv_set);
+            ev_sub("user.update", stv_user);
+        } else if (op == 0) { /* dispatch: algo cambió en el set o en el usuario */
+            if (g_getenv("TWV_DEBUG")) g_printerr("[twv] 7TV: cambio de emotes, recargando\n");
+            refresh_soon(1500);
+        } else if (op == 4) { /* el servidor pide reconectar */
+            ev_close();
+            ev_retry_src = g_timeout_add_seconds(2, ev_retry, NULL);
+        }
+    }
+    g_object_unref(jp);
+}
+
+static void ev_closed(SoupWebsocketConnection *c, gpointer _) {
+    g_clear_object(&ev);
+    g_clear_pointer(&ev_for, g_free);
+    if (chan_room && !ev_retry_src) ev_retry_src = g_timeout_add_seconds(15, ev_retry, NULL);
+}
+
+static void ev_ready(GObject *src, GAsyncResult *res, gpointer room) {
+    SoupWebsocketConnection *c = soup_session_websocket_connect_finish(SOUP_SESSION(src), res, NULL);
+    gboolean cur = g_strcmp0(room, chan_room) == 0 && !ev;
+    g_free(room);
+    if (!c) {
+        if (cur && !ev_retry_src) ev_retry_src = g_timeout_add_seconds(30, ev_retry, NULL);
+        return;
+    }
+    if (!cur) { soup_websocket_connection_close(c, SOUP_WEBSOCKET_CLOSE_NORMAL, NULL); g_object_unref(c); return; }
+    ev = c;
+    ev_for = g_strdup(stv_set);
+    soup_websocket_connection_set_max_incoming_payload_size(ev, 8 << 20);
+    soup_websocket_connection_set_keepalive_interval(ev, 0);
+    g_signal_connect(ev, "message", G_CALLBACK(ev_message), &ev);
+    g_signal_connect(ev, "closed", G_CALLBACK(ev_closed), &ev);
+}
+
+static void ev_connect(void) {
+    if (!poll_src) poll_src = g_timeout_add_seconds(g_getenv("TWV_TEST_POLL") ? atoi(g_getenv("TWV_TEST_POLL")) : 300, poll_tick, NULL);
+    if (!stv_set) { ev_close(); return; }      /* el canal no usa 7TV */
+    if (ev && !g_strcmp0(ev_for, stv_set)) return; /* ya escuchando este set */
+    ev_close();
+    SoupMessage *m = soup_message_new("GET", "wss://events.7tv.io/v3");
+    if (!m) return;
+    soup_session_websocket_connect_async(http, m, NULL, NULL, G_PRIORITY_DEFAULT, NULL, ev_ready,
+                                         g_strdup(chan_room));
+    g_object_unref(m);
+}
+
+/* ---------- badges ---------- */
+static GHashTable *bglob, *bchan;
+
+static void badges_parse(GHashTable *t, JsonNode *r) {
+    if (!r || !JSON_NODE_HOLDS_OBJECT(r)) return;
+    JsonArray *a = jarr(json_node_get_object(r), "data");
+    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+        JsonObject *s = json_array_get_object_element(a, i);
+        JsonArray *v = jarr(s, "versions");
+        for (guint j = 0; v && j < json_array_get_length(v); j++) {
+            JsonObject *o = json_array_get_object_element(v, j);
+            const char *u = jstr(o, ui_scale > 1 ? "image_url_2x" : "image_url_1x");
+            if (u)
+                g_hash_table_replace(t, g_strdup_printf("%s/%s", jstr(s, "set_id"), jstr(o, "id")),
+                                     g_strdup(u));
+        }
+    }
+}
+static gboolean room_ok(gpointer room) { return room == NULL || g_strcmp0(room, chan_room) == 0; }
+static void on_bglob(JsonNode *r, guint st, gpointer _) { badges_parse(bglob, r); }
+static void on_bchan(JsonNode *r, guint st, gpointer room) {
+    if (room_ok(room)) badges_parse(bchan, r);
+    g_free(room);
+}
+
+const char *badge_url(const char *set, const char *ver) {
+    char k[128];
+    g_snprintf(k, sizeof k, "%s/%s", set, ver);
+    const char *u = bchan ? g_hash_table_lookup(bchan, k) : NULL;
+    return u ? u : bglob ? g_hash_table_lookup(bglob, k) : NULL;
+}
+
+void emotes_global(void) {
+    glob = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, ent_free);
+    bglob = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    http_json("GET", "https://7tv.io/v3/emote-sets/global", AUTH_NONE, NULL, on_7tv, NULL);
+    http_json("GET", "https://api.betterttv.net/3/cached/emotes/global", AUTH_NONE, NULL, on_bttv, NULL);
+    http_json("GET", "https://api.betterttv.net/3/cached/frankerfacez/emotes/global", AUTH_NONE,
+              NULL, on_ffz, NULL);
+    if (auth.token)
+        http_json("GET", "https://api.twitch.tv/helix/chat/badges/global", AUTH_HELIX, NULL, on_bglob,
+                  NULL);
+}
+
+void emotes_channel(const char *room) {
+    if (g_strcmp0(room, chan_room) == 0) return;
+    g_free(chan_room);
+    chan_room = g_strdup(room);
+    ev_close();
+    g_clear_pointer(&stv_set, g_free);
+    g_clear_pointer(&stv_user, g_free);
+    if (refresh_src) { g_source_remove(refresh_src); refresh_src = 0; }
+    if (chan) { g_hash_table_destroy(chan); chan = NULL; }
+    if (bchan) g_hash_table_destroy(bchan);
+    bchan = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    chan_fetch(FALSE);
+    if (auth.token) {
+        char *u = g_strdup_printf("https://api.twitch.tv/helix/chat/badges?broadcaster_id=%s", room);
+        http_json("GET", u, AUTH_HELIX, NULL, on_bchan, g_strdup(room));
+        g_free(u);
+    }
+}

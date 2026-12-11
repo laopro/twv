@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# twv [CANAL]      abre twv (sin canal: el último que viste)
+# twv update       baja lo nuevo de GitHub y lo compila
+# twv check        solo dice si hay algo nuevo
+# twv version      versión instalada
+# twv uninstall    quita la app (tu sesión y ajustes se quedan)
+APP="${TWV_APP:-@APP@}"
+cd_app() { cd "$APP" 2>/dev/null || { echo "twv no está instalado en $APP" >&2; exit 1; }; }
+ver() { git -C "$APP" log -1 --date=format:'%Y-%m-%d %H:%M' --format='%cd (%h)'; }
+
+case "${1:-}" in
+update)
+    cd_app
+    echo "Buscando actualizaciones…"
+    git fetch -q origin || { echo "No se pudo conectar a GitHub" >&2; exit 1; }
+    if [[ $(git rev-parse HEAD) == $(git rev-parse '@{u}') && -x twv ]]; then
+        echo "Ya tienes lo último: $(ver)"; exit 0
+    fi
+    git --no-pager log --format='  • %s' HEAD..'@{u}'
+    git merge -q --ff-only '@{u}' || { echo "Hay cambios locales en $APP; no toco nada." >&2; exit 1; }
+    exec bash "$APP/install.sh" --update
+    ;;
+check)
+    cd_app
+    git fetch -q origin || { echo "No se pudo conectar a GitHub" >&2; exit 1; }
+    n=$(git rev-list --count HEAD..'@{u}')
+    if ((n)); then echo "Hay $n cambio(s) nuevo(s):"; git --no-pager log --format='  • %s' HEAD..'@{u}'; echo "Ejecuta: twv update"
+    else echo "Ya tienes lo último: $(ver)"; fi
+    ;;
+version | --version | -v) cd_app; echo "twv $(ver)" ;;
+uninstall)
+    rm -f "$HOME/.local/bin/twv" "$HOME/.local/share/applications/io.github.laopro.twv.desktop" \
+        "$HOME/.local/share/icons/hicolor/256x256/apps/twv.png"
+    [[ -L $HOME/.local/bin/tw ]] && rm -f "$HOME/.local/bin/tw"
+    [[ $APP == "$HOME/.local/share/twv/app" ]] && rm -rf "$APP"
+    echo "twv desinstalado. Tu sesión y ajustes siguen en ~/.config/twv y ~/.local/share/twv."
+    ;;
+help | -h | --help) sed -n '2,7p' "$0" | sed 's/^# //' ;;
+*) cd_app; exec setsid -f "$APP/twv" "$@" >/dev/null 2>&1 ;;
+esac
