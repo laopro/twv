@@ -90,6 +90,7 @@ void video_toggle_fullscreen(void);
 
 /* ---- points.c ---- */
 GtkWidget *points_new(void);
+GtkWidget *points_button(void); /* saldo compacto junto al chat; el detalle va en su ventanita */
 void points_start(const char *channel);
 void points_stop(void);
 

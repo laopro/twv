@@ -2,10 +2,12 @@
 #include "twv.h"
 #include <signal.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define WATCH_CYCLE 300 /* Twitch da +10 cada 5 min viendo */
 #define FEED_MAX 4
 
+static GtkWidget *pbtn, *pbtn_amt, *pbtn_gain; /* botón compacto junto al chat, como en twitch.tv */
 static GtkWidget *card, *state_lbl, *total_lbl, *sess_lbl, *bar, *next_lbl, *feed, *login_btn;
 static GSubprocess *proc;
 static GDataInputStream *reader;
@@ -18,15 +20,39 @@ static gint64 watched; /* segundos viendo con el canal en vivo */
 static guint restart_id;
 static int feed_n;
 
+/* 26100 → "26.1 K", como lo abrevia Twitch */
+static char *compact(long v) {
+    if (v < 0) return g_strdup("—");
+    if (v < 1000) return g_strdup_printf("%ld", v);
+    double d = v >= 1000000 ? v / 1e6 : v / 1e3;
+    char *s = d < 100 ? g_strdup_printf("%.1f", d) : g_strdup_printf("%.0f", d);
+    if (g_str_has_suffix(s, ".0")) s[strlen(s) - 2] = 0;
+    char *r = g_strdup_printf("%s %s", s, v >= 1000000 ? "M" : "K");
+    g_free(s);
+    return r;
+}
+
 static void set_total(long v) {
     balance = v;
     char *s = v >= 0 ? fmt_points(v) : g_strdup("—");
     gtk_label_set_text(GTK_LABEL(total_lbl), s);
     g_free(s);
+    if (pbtn_amt) {
+        char *c = compact(v);
+        gtk_label_set_text(GTK_LABEL(pbtn_amt), c);
+        g_free(c);
+    }
 }
 
 static void set_state(const char *t, const char *css) {
     gtk_label_set_text(GTK_LABEL(state_lbl), t);
+    if (pbtn) {
+        char *tip = g_strdup_printf("Puntos de canal · %s", t);
+        gtk_widget_set_tooltip_text(pbtn, tip);
+        g_free(tip);
+        if (css && !strcmp(css, "err")) gtk_widget_add_css_class(pbtn, "err");
+        else gtk_widget_remove_css_class(pbtn, "err");
+    }
     gtk_widget_remove_css_class(state_lbl, "on");
     gtk_widget_remove_css_class(state_lbl, "off");
     gtk_widget_remove_css_class(state_lbl, "err");
@@ -102,7 +128,10 @@ static gboolean tick(gpointer _) {
     return G_SOURCE_CONTINUE;
 }
 
-static void unflash(gpointer _) { gtk_widget_remove_css_class(total_lbl, "flash"); }
+static void unflash(gpointer _) {
+    gtk_widget_remove_css_class(total_lbl, "flash");
+    if (pbtn_gain) gtk_widget_set_visible(pbtn_gain, FALSE);
+}
 
 static void handle(const char *line) {
     JsonParser *jp = json_parser_new();
@@ -124,7 +153,13 @@ static void handle(const char *line) {
         feed_add(pts, r ? r : "?");
         update_session();
         gtk_widget_add_css_class(total_lbl, "flash");
-        g_timeout_add_once(1200, unflash, NULL);
+        if (pbtn_gain) { /* "+10" junto al saldo, como en twitch.tv */
+            char t[24];
+            g_snprintf(t, sizeof t, "+%d", pts);
+            gtk_label_set_text(GTK_LABEL(pbtn_gain), t);
+            gtk_widget_set_visible(pbtn_gain, TRUE);
+        }
+        g_timeout_add_once(3000, unflash, NULL);
     } else if (!strcmp(type, "warn")) {
         const char *m = jstr(o, "msg");
         if (m && strstr(m, "BADAUTH")) {
@@ -297,4 +332,50 @@ GtkWidget *points_new(void) {
     g_signal_connect(card, "destroy", G_CALLBACK(on_destroy), NULL);
     g_timeout_add_seconds(1, tick, NULL);
     return card;
+}
+
+/* ícono de puntos de canal: aro con un arco interior, dibujado (sin depender del tema de íconos) */
+static void draw_icon(GtkDrawingArea *a, cairo_t *cr, int w, int h, gpointer _) {
+    GdkRGBA c;
+    gtk_widget_get_color(GTK_WIDGET(a), &c);
+    gdk_cairo_set_source_rgba(cr, &c);
+    double r = MIN(w, h) / 2.0 - 1.2;
+    cairo_set_line_width(cr, 1.8);
+    cairo_arc(cr, w / 2.0, h / 2.0, r, 0, 2 * G_PI);
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 1.6);
+    cairo_arc(cr, w / 2.0, h / 2.0, r * 0.5, G_PI, 1.5 * G_PI);
+    cairo_stroke(cr);
+}
+
+GtkWidget *points_button(void) {
+    pbtn = gtk_menu_button_new();
+    gtk_widget_add_css_class(pbtn, "pts-btn");
+    gtk_menu_button_set_direction(GTK_MENU_BUTTON(pbtn), GTK_ARROW_UP);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    GtkWidget *ic = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(ic), 16);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(ic), 16);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ic), draw_icon, NULL, NULL);
+    gtk_widget_set_valign(ic, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(ic, "pts-icon");
+    pbtn_amt = gtk_label_new("—");
+    pbtn_gain = gtk_label_new("");
+    gtk_widget_add_css_class(pbtn_gain, "pts-gain");
+    gtk_widget_set_visible(pbtn_gain, FALSE);
+    gtk_box_append(GTK_BOX(box), ic);
+    gtk_box_append(GTK_BOX(box), pbtn_amt);
+    gtk_box_append(GTK_BOX(box), pbtn_gain);
+    gtk_menu_button_set_child(GTK_MENU_BUTTON(pbtn), box);
+    GtkWidget *pop = gtk_popover_new();
+    gtk_widget_add_css_class(pop, "pts-pop");
+    gtk_widget_set_size_request(card ? card : points_new(), 300, -1);
+    gtk_popover_set_child(GTK_POPOVER(pop), card);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(pbtn), pop);
+    char *c = compact(balance);
+    gtk_label_set_text(GTK_LABEL(pbtn_amt), c);
+    g_free(c);
+    gtk_widget_set_tooltip_text(pbtn, "Puntos de canal");
+    if (g_getenv("TWV_POPTEST")) g_timeout_add_seconds_once(atoi(g_getenv("TWV_POPTEST")), (GSourceOnceFunc)gtk_menu_button_popup, pbtn);
+    return pbtn;
 }

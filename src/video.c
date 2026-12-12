@@ -26,7 +26,7 @@ typedef struct {
 
 static mpv_handle *mpv;
 static mpv_render_context *rctx;
-static GtkWidget *glarea, *video_ov, *status_lbl, *buf_lbl, *view_lbl, *up_lbl, *qdrop, *vol, *mute_btn, *root_box;
+static GtkWidget *glarea, *video_ov, *status_lbl, *buf_lbl, *view_lbl, *up_lbl, *title_lbl, *qdrop, *vol, *mute_btn, *root_box;
 static GtkWindow *main_win, *pip_win;
 static GtkStringList *qmodel;
 static GPtrArray *qids; /* ids de calidad paralelos al modelo */
@@ -492,6 +492,7 @@ static void info_done(JsonNode *r, guint st, gpointer ch) {
     if (!a || !json_array_get_length(a)) {
         gtk_label_set_text(GTK_LABEL(view_lbl), st == 200 ? "offline" : "");
         gtk_label_set_text(GTK_LABEL(up_lbl), "");
+        gtk_label_set_text(GTK_LABEL(title_lbl), "");
         return;
     }
     JsonObject *o = json_array_get_object_element(a, 0);
@@ -501,6 +502,8 @@ static void info_done(JsonNode *r, guint st, gpointer ch) {
     g_free(t); g_free(n);
     if (jstr(o, "started_at")) started_at = g_date_time_new_from_iso8601(jstr(o, "started_at"), NULL);
     media_set_info(channel, jstr(o, "title"));
+    gtk_label_set_text(GTK_LABEL(title_lbl), jstr(o, "title") ? jstr(o, "title") : "");
+    gtk_widget_set_tooltip_text(title_lbl, jstr(o, "title"));
 }
 
 static gboolean info_poll(gpointer _) {
@@ -743,6 +746,7 @@ GtkWidget *video_new(GtkWindow *win) {
     gtk_widget_set_size_request(vol, 110, -1);
     gtk_range_set_value(GTK_RANGE(vol), v);
     g_signal_connect(vol, "value-changed", G_CALLBACK(vol_changed), NULL);
+    g_object_ref_sink(vol); /* sin barra visible: el volumen va con la rueda sobre el video y ↑/↓ */
     qmodel = gtk_string_list_new(NULL);
     gtk_string_list_append(qmodel, "…");
     qdrop = gtk_drop_down_new(G_LIST_MODEL(qmodel), NULL);
@@ -757,10 +761,14 @@ GtkWidget *video_new(GtkWindow *win) {
     up_lbl = gtk_label_new("");
     gtk_widget_add_css_class(up_lbl, "buf");
     gtk_widget_set_tooltip_text(up_lbl, "Tiempo en directo");
-    GtkWidget *sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_hexpand(sp, TRUE);
+    title_lbl = gtk_label_new("");
+    gtk_widget_add_css_class(title_lbl, "stream-title");
+    gtk_label_set_ellipsize(GTK_LABEL(title_lbl), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(title_lbl), 0);
+    gtk_widget_set_hexpand(title_lbl, TRUE);
+    gtk_widget_set_margin_start(title_lbl, 6);
+    GtkWidget *sp = title_lbl;
     gtk_box_append(GTK_BOX(bar), mute_btn);
-    gtk_box_append(GTK_BOX(bar), vol);
     gtk_box_append(GTK_BOX(bar), qdrop);
     gtk_box_append(GTK_BOX(bar), buf_lbl);
     gtk_box_append(GTK_BOX(bar), view_lbl);
@@ -796,7 +804,9 @@ void video_play(const char *ch) {
     if (use_sl) load_qualities();
     gtk_label_set_text(GTK_LABEL(view_lbl), "");
     gtk_label_set_text(GTK_LABEL(up_lbl), "");
+    gtk_label_set_text(GTK_LABEL(title_lbl), "");
     g_clear_pointer(&started_at, g_date_time_unref);
+    gtk_label_set_text(GTK_LABEL(title_lbl), "");
     media_set_info(channel, NULL);
     if (user_paused) {
         user_paused = FALSE;

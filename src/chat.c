@@ -7,7 +7,7 @@
 static GListStore *store;
 static GtkListView *list;
 static GtkScrolledWindow *scroller;
-static GtkWidget *more_btn, *entry;
+static GtkWidget *more_btn, *entry, *send_btn;
 static SoupWebsocketConnection *ws;
 static char *channel;
 static gboolean stick = TRUE, connecting;
@@ -136,7 +136,7 @@ static void set_entry_state(void) {
     gtk_editable_set_editable(GTK_EDITABLE(entry), auth_can_send());
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry), auth_can_send()
                                        ? "Enviar mensaje"
-                                       : "Inicia sesión (botón de arriba) para escribir");
+                                       : "Inicia sesión para escribir");
 }
 
 static void mark_deleted(const char *key, const char *val) {
@@ -338,6 +338,10 @@ void chat_relogin(void) {
 }
 
 static void on_send(GtkEntry *e, gpointer _) {
+    if (!auth_can_send()) {
+        auth_login(app_window(), G_CALLBACK(chat_relogin), NULL);
+        return;
+    }
     const char *t = gtk_editable_get_text(GTK_EDITABLE(e));
     if (!*t || !channel) return;
     if (!auth_can_send()) {
@@ -407,8 +411,21 @@ GtkWidget *chat_new(void) {
     gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(ec));
     set_entry_state();
 
+    /* abajo, como en twitch.tv: puntos a la izquierda y botón "Chat" a la derecha */
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(row, "chat-actions");
+    GtkWidget *sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(sp, TRUE);
+    send_btn = gtk_button_new_with_label("Chat");
+    gtk_widget_add_css_class(send_btn, "chat-send");
+    g_signal_connect_swapped(send_btn, "clicked", G_CALLBACK(on_send), entry);
+    gtk_box_append(GTK_BOX(row), points_button());
+    gtk_box_append(GTK_BOX(row), sp);
+    gtk_box_append(GTK_BOX(row), send_btn);
+
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(box), ov);
     gtk_box_append(GTK_BOX(box), entry);
+    gtk_box_append(GTK_BOX(box), row);
     return box;
 }

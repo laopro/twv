@@ -15,7 +15,7 @@ static const char *CSS =
     ".vstatus { background: rgba(0,0,0,.65); color: #eee; padding: 10px 16px; border-radius: 8px; font-size: 14pt; }"
     ".controls { padding: 2px 6px; background: #18181b; }"
     ".controls .buf { color: #adadb8; font-feature-settings: 'tnum'; margin-left: 6px; }"
-    ".points { padding: 8px 12px 6px; background: #1f1f23; border-bottom: 1px solid #2a2a2e; }"
+    ".points { padding: 6px 4px 2px; }"
     ".ptitle { font-size: 8pt; font-weight: bold; color: #adadb8; letter-spacing: 1px; }"
     ".pstate { font-size: 8.5pt; color: #adadb8; } .pstate.on { color: #00e676; } .pstate.err { color: #ff6b6b; }"
     ".ptotal { font-size: 20pt; font-weight: 800; color: #bf94ff; transition: color 300ms; }"
@@ -33,7 +33,21 @@ static const char *CSS =
     "msg.system { border-left: 3px solid #9147ff; padding-left: 6px; }"
     "msg.deleted { opacity: .35; }"
     ".more { background: #9147ff; color: white; border-radius: 14px; padding: 2px 12px; }"
-    ".chat-entry { margin: 6px; }"
+    /* entrada y botones estilo twitch.tv */
+    ".chat-entry { margin: 8px 10px 0; min-height: 36px; border-radius: 6px; background: #2f2f35;"
+    "  border: 2px solid transparent; box-shadow: none; outline: none; color: #efeff1; }"
+    ".chat-entry:focus-within { background: #0e0e10; border-color: #a970ff; }"
+    ".chat-actions { margin: 6px 10px 10px; }"
+    "menubutton.pts-btn > button, menubutton.pts-btn > button:checked { padding: 2px 6px; min-height: 30px; background: none; box-shadow: none; border: none; outline: none; color: #dedee3;"
+    "  font-weight: 600; border-radius: 4px; }"
+    "menubutton.pts-btn > button:hover { background: rgba(83,83,95,.48); }"
+    "menubutton.pts-btn.err > button { color: #ff6b6b; }"
+    ".pts-btn arrow { -gtk-icon-size: 0; min-width: 0; min-height: 0; }"
+    ".pts-gain { color: #00e676; font-weight: 700; font-size: 9pt; }"
+    ".chat-send { background: #9147ff; color: #fff; font-weight: 600; min-height: 30px; padding: 0 12px;"
+    "  border-radius: 4px; box-shadow: none; }"
+    ".chat-send:hover { background: #772ce8; }"
+    ".pts-pop > contents { padding: 6px; }"
     ".login { padding: 18px; } .login-code { font-size: 26pt; font-weight: 800; letter-spacing: 4px; color: #bf94ff; }"
     ".live-row { padding: 4px 6px; } .live-row .sub { font-size: 8.5pt; color: #adadb8; }"
     ".live-row .viewers { color: #ff6b6b; font-size: 8.5pt; }";
@@ -364,7 +378,6 @@ static void activate(GtkApplication *app, gpointer _) {
     /* video | puntos + chat */
     right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(right, "chatbox");
-    gtk_box_append(GTK_BOX(right), points_new());
     gtk_box_append(GTK_BOX(right), chat_new());
     gtk_widget_set_size_request(right, 300, -1);
 
