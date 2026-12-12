@@ -252,17 +252,20 @@ GdkPaintable *emote_get(const char *url, int w, int h) {
 
 /* ---------- registro de emotes de terceros ---------- */
 
-typedef struct { char *url; int w, h, prio; } Ent;
-static void ent_free(gpointer p) { Ent *e = p; g_free(e->url); g_free(e); }
+typedef struct { char *url, *big, *owner; int w, h, prio; } Ent;
+static void ent_free(gpointer p) { Ent *e = p; g_free(e->url); g_free(e->big); g_free(e->owner); g_free(e); }
 static GHashTable *glob, *chan;
 static char *chan_room;
 
-static void reg(GHashTable *t, const char *name, char *url, int w, int h, int prio) {
-    if (!name || !url) { g_free(url); return; }
+/* url y big pasan a ser del registro */
+static void reg_full(GHashTable *t, const char *name, char *url, int w, int h, int prio, char *big,
+                     const char *owner) {
+    if (!name || !url) { g_free(url); g_free(big); return; }
     Ent *old = g_hash_table_lookup(t, name);
-    if (old && old->prio >= prio) { g_free(url); return; }
+    if (old && old->prio >= prio) { g_free(url); g_free(big); return; }
     Ent *e = g_new(Ent, 1);
     e->url = url; e->w = w; e->h = h; e->prio = prio;
+    e->big = big; e->owner = g_strdup(owner);
     g_hash_table_replace(t, g_strdup(name), e);
 }
 
@@ -276,8 +279,120 @@ gboolean emote_lookup(const char *name, EmoteRef *out) {
     if (!e && glob) e = g_hash_table_lookup(glob, name);
     if (!e || !prov_on[prov(e->prio)]) return FALSE;
     out->url = e->url; out->w = e->w; out->h = e->h;
+    out->big = e->big ? e->big : e->url;
+    out->owner = e->owner;
+    out->prov = prov(e->prio);
+    out->global = e->prio < 20;
     return TRUE;
 }
+
+/* ---------- tus emotes de Twitch (suscripciones, seguidor, globales) ---------- */
+static GHashTable *tw; /* nombre -> Ent (owner = tipo) */
+
+static const char *tw_type(const char *t) {
+    if (!g_strcmp0(t, "subscriptions")) return "Emote de suscriptor";
+    if (!g_strcmp0(t, "follower")) return "Emote de seguidor";
+    if (!g_strcmp0(t, "globals") || !g_strcmp0(t, "smilies")) return "Emote global de Twitch";
+    if (!g_strcmp0(t, "bitstier")) return "Emote de bits";
+    return "Emote de Twitch";
+}
+
+static void tw_add(JsonArray *a) {
+    if (!tw) tw = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, ent_free);
+    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+        JsonObject *o = json_array_get_object_element(a, i);
+        const char *id = jstr(o, "id"), *name = jstr(o, "name");
+        if (!id || !name) continue;
+        Ent *e = g_new0(Ent, 1);
+        e->url = g_strdup_printf("https://static-cdn.jtvnw.net/emoticons/v2/%s/default/dark/%s", id, ui_scale > 1 ? "2.0" : "1.0");
+        e->big = g_strdup_printf("https://static-cdn.jtvnw.net/emoticons/v2/%s/default/dark/3.0", id);
+        e->owner = g_strdup(tw_type(jstr(o, "emote_type")));
+        e->w = e->h = 28;
+        g_hash_table_replace(tw, g_strdup(name), e);
+    }
+}
+
+static char *tw_bid;
+static void on_tw_user(JsonNode *r, guint st, gpointer gen) {
+    if (!r || !JSON_NODE_HOLDS_OBJECT(r)) return;
+    JsonObject *o = json_node_get_object(r);
+    tw_add(jarr(o, "data"));
+    JsonObject *pg = jobj(o, "pagination");
+    const char *cur = jstr(pg, "cursor");
+    if (cur && *cur) {
+        char *u = g_strdup_printf("https://api.twitch.tv/helix/chat/emotes/user?user_id=%s%s%s&after=%s",
+                                  auth.user_id, tw_bid ? "&broadcaster_id=" : "", tw_bid ? tw_bid : "", cur);
+        http_json("GET", u, AUTH_HELIX, NULL, on_tw_user, gen);
+        g_free(u);
+    }
+}
+
+void emotes_twitch_user(const char *bid) {
+    if (!auth.token || !auth.user_id || !auth.scopes || !strstr(auth.scopes, "user:read:emotes")) return;
+    if (tw) g_hash_table_remove_all(tw);
+    g_free(tw_bid);
+    tw_bid = g_strdup(bid);
+    char *u = g_strdup_printf("https://api.twitch.tv/helix/chat/emotes/user?user_id=%s%s%s", auth.user_id,
+                              bid ? "&broadcaster_id=" : "", bid ? bid : "");
+    http_json("GET", u, AUTH_HELIX, NULL, on_tw_user, NULL);
+    g_free(u);
+}
+
+static void on_tw_set(JsonNode *r, guint st, gpointer _) {
+    if (r && JSON_NODE_HOLDS_OBJECT(r)) tw_add(jarr(json_node_get_object(r), "data"));
+}
+
+/* sin el permiso user:read:emotes: los sets que manda el chat al conectar */
+void emotes_twitch_sets(const char *sets) {
+    if (!sets || !*sets || !auth.token) return;
+    if (auth.scopes && strstr(auth.scopes, "user:read:emotes")) return;
+    char **ids = g_strsplit(sets, ",", -1);
+    GString *q = g_string_new(NULL);
+    int n = 0;
+    for (char **i = ids;; i++) {
+        if (*i && **i) { g_string_append_printf(q, "%semote_set_id=%s", q->len ? "&" : "", *i); n++; }
+        if ((!*i || n == 25) && q->len) {
+            char *u = g_strdup_printf("https://api.twitch.tv/helix/chat/emotes/set?%s", q->str);
+            http_json("GET", u, AUTH_HELIX, NULL, on_tw_set, NULL);
+            g_free(u);
+            g_string_truncate(q, 0);
+            n = 0;
+        }
+        if (!*i) break;
+    }
+    g_string_free(q, TRUE);
+    g_strfreev(ids);
+}
+
+/* para el menú de emotes y el autocompletado: 0 = del canal, 1 = globales, 2 = tus emotes de Twitch */
+void emotes_foreach(int scope, EmoteFn fn, gpointer ud) {
+    if (scope == 2) {
+        if (!tw) return;
+        GHashTableIter it;
+        gpointer k, v;
+        g_hash_table_iter_init(&it, tw);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            Ent *e = v;
+            EmoteRef r = {e->url, e->w, e->h, e->big, e->owner, 3, TRUE};
+            fn(k, &r, ud);
+        }
+        return;
+    }
+    GHashTable *t = scope ? glob : chan;
+    if (!t) return;
+    GHashTableIter it;
+    gpointer k, v;
+    g_hash_table_iter_init(&it, t);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        Ent *e = v;
+        if (!prov_on[prov(e->prio)]) continue;
+        if (scope && chan && g_hash_table_contains(chan, k)) continue; /* el del canal tapa al global */
+        EmoteRef r = {e->url, e->w, e->h, e->big ? e->big : e->url, e->owner, prov(e->prio), e->prio < 20};
+        fn(k, &r, ud);
+    }
+}
+
+const char *emote_provider_name(int p) { return p == 0 ? "7TV" : p == 1 ? "BetterTTV" : p == 2 ? "FrankerFaceZ" : "Twitch"; }
 
 static const char *sx(void) { return ui_scale > 1 ? "2x" : "1x"; }
 
@@ -297,7 +412,11 @@ static void seventv_list(GHashTable *t, JsonArray *a, int prio) {
                 h = json_object_get_int_member_with_default(f, "height", 0);
             }
         }
-        reg(t, jstr(o, "name"), g_strdup_printf("https:%s/%s.webp", u, sx()), w, h, prio);
+        JsonObject *ow = d ? jobj(d, "owner") : NULL;
+        const char *own = jstr(ow, "display_name");
+        if (!own) own = jstr(ow, "username");
+        reg_full(t, jstr(o, "name"), g_strdup_printf("https:%s/%s.webp", u, sx()), w, h, prio,
+                 g_strdup_printf("https:%s/4x.webp", u), own);
     }
 }
 
@@ -374,9 +493,11 @@ static void on_7tv(JsonNode *r, guint st, gpointer ud) {
 static void bttv_list(GHashTable *t, JsonArray *a, int prio) {
     for (guint i = 0; a && i < json_array_get_length(a); i++) {
         JsonObject *o = json_array_get_object_element(a, i);
-        reg(t, jstr(o, "code"),
-            g_strdup_printf("https://cdn.betterttv.net/emote/%s/%s.webp", jstr(o, "id"), sx()), 0,
-            28, prio);
+        JsonObject *us = jobj(o, "user");
+        reg_full(t, jstr(o, "code"),
+                 g_strdup_printf("https://cdn.betterttv.net/emote/%s/%s.webp", jstr(o, "id"), sx()), 0,
+                 28, prio, g_strdup_printf("https://cdn.betterttv.net/emote/%s/3x.webp", jstr(o, "id")),
+                 us ? jstr(us, "displayName") : NULL);
     }
 }
 
@@ -403,7 +524,11 @@ static void ffz_list(GHashTable *t, JsonArray *a, int prio) {
         JsonObject *im = jobj(o, "images");
         const char *u = jstr(im, ui_scale > 1 ? "2x" : "1x");
         if (!u) u = jstr(im, "1x");
-        if (u) reg(t, jstr(o, "code"), g_strdup(u), 0, 28, prio);
+        const char *b = jstr(im, "4x");
+        if (!b) b = jstr(im, "2x");
+        JsonObject *us = jobj(o, "user");
+        if (u) reg_full(t, jstr(o, "code"), g_strdup(u), 0, 28, prio, g_strdup(b ? b : u),
+                        us ? jstr(us, "displayName") : NULL);
     }
 }
 
@@ -556,9 +681,12 @@ static void badges_parse(GHashTable *t, JsonNode *r) {
         for (guint j = 0; v && j < json_array_get_length(v); j++) {
             JsonObject *o = json_array_get_object_element(v, j);
             const char *u = jstr(o, ui_scale > 1 ? "image_url_2x" : "image_url_1x");
-            if (u)
-                g_hash_table_replace(t, g_strdup_printf("%s/%s", jstr(s, "set_id"), jstr(o, "id")),
-                                     g_strdup(u));
+            const char *big = jstr(o, "image_url_4x");
+            if (u) { /* "url\ttítulo\turl grande" */
+                char *v = g_strdup_printf("%s\t%s\t%s", u, jstr(o, "title") ? jstr(o, "title") : "",
+                                          big ? big : u);
+                g_hash_table_replace(t, g_strdup_printf("%s/%s", jstr(s, "set_id"), jstr(o, "id")), v);
+            }
         }
     }
 }
@@ -569,11 +697,19 @@ static void on_bchan(JsonNode *r, guint st, gpointer room) {
     g_free(room);
 }
 
-const char *badge_url(const char *set, const char *ver) {
+/* devuelve url, y si se piden, título e imagen grande (cadenas nuevas) */
+gboolean badge_info(const char *set, const char *ver, char **url, char **title, char **big) {
     char k[128];
     g_snprintf(k, sizeof k, "%s/%s", set, ver);
     const char *u = bchan ? g_hash_table_lookup(bchan, k) : NULL;
-    return u ? u : bglob ? g_hash_table_lookup(bglob, k) : NULL;
+    if (!u && bglob) u = g_hash_table_lookup(bglob, k);
+    if (!u) return FALSE;
+    char **f = g_strsplit(u, "\t", 3);
+    if (url) *url = g_strdup(f[0]);
+    if (title) *title = g_strdup(f[0] && f[1] ? f[1] : "");
+    if (big) *big = g_strdup(f[0] && f[1] && f[2] ? f[2] : f[0]);
+    g_strfreev(f);
+    return TRUE;
 }
 
 void emotes_global(void) {
@@ -600,6 +736,7 @@ void emotes_channel(const char *room) {
     if (bchan) g_hash_table_destroy(bchan);
     bchan = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     chan_fetch(FALSE);
+    emotes_twitch_user(room); /* incluye los de seguidor de este canal */
     if (auth.token) {
         char *u = g_strdup_printf("https://api.twitch.tv/helix/chat/badges?broadcaster_id=%s", room);
         http_json("GET", u, AUTH_HELIX, NULL, on_bchan, g_strdup(room));

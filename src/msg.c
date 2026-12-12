@@ -9,7 +9,16 @@ typedef struct {
     int idx;
     GdkPaintable *p;
     gulong s_size, s_cont;
+    char *title, *sub, *big; /* tooltip: nombre, de dónde es / autor, imagen grande */
+    int w, h;
 } Shape;
+
+static void shape_clear(Shape *s) {
+    g_signal_handler_disconnect(s->p, s->s_size);
+    g_signal_handler_disconnect(s->p, s->s_cont);
+    g_object_unref(s->p);
+    g_free(s->title); g_free(s->sub); g_free(s->big);
+}
 
 typedef struct {
     int start, end;
@@ -118,10 +127,7 @@ static void msg_css_changed(GtkWidget *w, GtkCssStyleChange *ch) {
 static void msg_dispose(GObject *o) {
     TwvMsg *m = TWV_MSG(o);
     for (guint i = 0; m->shapes && i < m->shapes->len; i++) {
-        Shape *s = &g_array_index(m->shapes, Shape, i);
-        g_signal_handler_disconnect(s->p, s->s_size);
-        g_signal_handler_disconnect(s->p, s->s_cont);
-        g_object_unref(s->p);
+        shape_clear(&g_array_index(m->shapes, Shape, i));
     }
     if (m->shapes) g_array_set_size(m->shapes, 0);
     G_OBJECT_CLASS(twv_msg_parent_class)->dispose(o);
@@ -140,11 +146,45 @@ static void msg_finalize(GObject *o) {
     G_OBJECT_CLASS(twv_msg_parent_class)->finalize(o);
 }
 
+/* tooltip al pasar el mouse por un emote o insignia: imagen grande, nombre y de dónde es (como Chatterino) */
+static gboolean msg_query_tooltip(GtkWidget *w, int x, int y, gboolean kb, GtkTooltip *tip) {
+    TwvMsg *m = TWV_MSG(w);
+    if (!m->layout || !m->shapes->len) return FALSE;
+    int idx, tr;
+    if (!pango_layout_xy_to_index(m->layout, x * PS, y * PS, &idx, &tr)) return FALSE;
+    for (guint i = 0; i < m->shapes->len; i++) {
+        Shape *s = &g_array_index(m->shapes, Shape, i);
+        if (s->idx != idx || !s->title) continue;
+        GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        if (s->big) {
+            int k = s->h <= 20 ? 4 : 3, bw = MIN(s->w * k, 3 * 112), bh = MIN(s->h * k, 112);
+            GtkWidget *pic = gtk_picture_new_for_paintable(emote_get(s->big, bw, bh));
+            gtk_picture_set_content_fit(GTK_PICTURE(pic), GTK_CONTENT_FIT_CONTAIN);
+            gtk_widget_set_size_request(pic, bw, bh);
+            gtk_widget_set_halign(pic, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(box), pic);
+        }
+        GtkWidget *t = gtk_label_new(s->title);
+        gtk_widget_add_css_class(t, "heading");
+        gtk_box_append(GTK_BOX(box), t);
+        if (s->sub) {
+            GtkWidget *l = gtk_label_new(s->sub);
+            gtk_label_set_justify(GTK_LABEL(l), GTK_JUSTIFY_CENTER);
+            gtk_widget_add_css_class(l, "dim-label");
+            gtk_box_append(GTK_BOX(box), l);
+        }
+        gtk_tooltip_set_custom(tip, box);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void twv_msg_class_init(TwvMsgClass *k) {
     GtkWidgetClass *wc = GTK_WIDGET_CLASS(k);
     wc->measure = msg_measure;
     wc->get_request_mode = msg_mode;
     wc->snapshot = msg_snapshot;
+    wc->query_tooltip = msg_query_tooltip;
     wc->css_changed = msg_css_changed;
     G_OBJECT_CLASS(k)->dispose = msg_dispose;
     G_OBJECT_CLASS(k)->finalize = msg_finalize;
@@ -156,6 +196,7 @@ static void twv_msg_init(TwvMsg *m) {
     m->base = pango_attr_list_new();
     m->shapes = g_array_new(FALSE, FALSE, sizeof(Shape));
     m->links = g_array_new(FALSE, FALSE, sizeof(Link));
+    gtk_widget_set_has_tooltip(GTK_WIDGET(m), TRUE);
 }
 
 /* ---------- construcción ---------- */
@@ -166,8 +207,8 @@ static void on_size(GdkPaintable *p, TwvMsg *m) {
 }
 static void on_cont(GdkPaintable *p, TwvMsg *m) { gtk_widget_queue_draw(GTK_WIDGET(m)); }
 
-static void add_shape(TwvMsg *m, GdkPaintable *p) {
-    Shape s = {(int)m->text->len, p, 0, 0};
+static void add_shape_tip(TwvMsg *m, GdkPaintable *p, char *title, char *sub, const char *big, int w, int h) {
+    Shape s = {(int)m->text->len, p, 0, 0, title, sub, g_strdup(big), w, h};
     g_object_ref(p); /* el emote vive mientras algún mensaje lo use */
     s.s_size = g_signal_connect(p, "invalidate-size", G_CALLBACK(on_size), m);
     s.s_cont = g_signal_connect(p, "invalidate-contents", G_CALLBACK(on_cont), m);
@@ -204,7 +245,9 @@ static void add_word(TwvMsg *m, const char *w, int n) {
     if (g_getenv("TWV_DEBUG") && g_strrstr(word, "angel"))
         g_printerr("[twv] palabra '%s' → %s\n", word, found ? e.url : "NO encontrado");
     if (found) {
-        add_shape(m, emote_get(e.url, e.w, e.h));
+        char *sub = g_strdup_printf("%s %s%s%s", e.global ? "Emote global de" : "Emote del canal de",
+                                    emote_provider_name(e.prov), e.owner ? "\nDe: " : "", e.owner ? e.owner : "");
+        add_shape_tip(m, emote_get(e.url, e.w, e.h), g_strdup(word), sub, e.big, e.w ? e.w : 28, e.h ? e.h : 28);
     } else if (g_str_has_prefix(word, "http://") || g_str_has_prefix(word, "https://") ||
                g_str_has_prefix(word, "www.")) {
         int st = m->text->len;
@@ -269,9 +312,12 @@ static void add_message(TwvMsg *m, const char *text, const char *emotes) {
         add_text(m, p, a - p);
         char *url = g_strdup_printf("https://static-cdn.jtvnw.net/emoticons/v2/%s/default/dark/%s",
                                     t->id, ui_scale > 1 ? "2.0" : "1.0");
-        add_shape(m, emote_get(url, 28, 28));
+        const char *b = g_utf8_offset_to_pointer(a, t->e - t->s + 1);
+        char *big = g_strdup_printf("https://static-cdn.jtvnw.net/emoticons/v2/%s/default/dark/3.0", t->id);
+        add_shape_tip(m, emote_get(url, 28, 28), g_strndup(a, b - a), g_strdup("Emote de Twitch"), big, 28, 28);
+        g_free(big);
         g_free(url);
-        p = g_utf8_offset_to_pointer(a, t->e - t->s + 1);
+        p = b;
         cp = t->e + 1;
     }
     add_text(m, p, strlen(p));
@@ -302,10 +348,12 @@ static void build(TwvMsg *m, const MsgSpec *s) {
             char *slash = strchr(*b, '/');
             if (!slash) continue;
             *slash = 0;
-            const char *u = badge_url(*b, slash + 1);
-            if (u) {
-                add_shape(m, emote_get(u, 18, 18));
+            char *u = NULL, *title = NULL, *big = NULL;
+            if (badge_info(*b, slash + 1, &u, &title, &big)) {
+                add_shape_tip(m, emote_get(u, 18, 18), title, g_strdup("Insignia"), big, 18, 18);
                 g_string_append_c(m->text, ' ');
+                g_free(u);
+                g_free(big);
             }
         }
         g_strfreev(bs);
@@ -327,10 +375,7 @@ static void build(TwvMsg *m, const MsgSpec *s) {
 
 static void clear_content(TwvMsg *m) {
     for (guint i = 0; i < m->shapes->len; i++) {
-        Shape *sh = &g_array_index(m->shapes, Shape, i);
-        g_signal_handler_disconnect(sh->p, sh->s_size);
-        g_signal_handler_disconnect(sh->p, sh->s_cont);
-        g_object_unref(sh->p);
+        shape_clear(&g_array_index(m->shapes, Shape, i));
     }
     g_array_set_size(m->shapes, 0);
     for (guint i = 0; i < m->links->len; i++) g_free(g_array_index(m->links, Link, i).url);

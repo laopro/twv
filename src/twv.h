@@ -5,7 +5,7 @@
 
 #define TV_CLIENT_ID "ue6666qo983tsx6so1t0vnawi233wa"
 #define TWV_SCOPES "channel_read chat:read chat:edit user_blocks_edit user_blocks_read " \
-                   "user_follows_edit user_read user:read:follows"
+                   "user_follows_edit user_read user:read:follows user:read:emotes"
 #define MINER_DIR  ".local/share/twitch-miner"
 
 /* ---- util.c ---- */
@@ -49,9 +49,19 @@ gboolean deps_ready(void);
 GdkPaintable *emote_get(const char *url, int w_hint, int h_hint);
 void emotes_global(void);
 void emotes_channel(const char *room_id);
-typedef struct { const char *url; int w, h; } EmoteRef;
+typedef struct {
+    const char *url; int w, h;
+    const char *big, *owner; /* imagen grande para el tooltip, autor */
+    int prov;                /* 0 7TV, 1 BTTV, 2 FFZ, 3 Twitch */
+    gboolean global;
+} EmoteRef;
 gboolean emote_lookup(const char *name, EmoteRef *out);
-const char *badge_url(const char *set, const char *ver);
+typedef void (*EmoteFn)(const char *name, const EmoteRef *e, gpointer ud);
+void emotes_foreach(int scope, EmoteFn fn, gpointer ud); /* 0 canal, 1 globales, 2 tus emotes de Twitch */
+const char *emote_provider_name(int prov);
+gboolean badge_info(const char *set, const char *ver, char **url, char **title, char **big);
+void emotes_twitch_sets(const char *emote_sets);   /* GLOBALUSERSTATE */
+void emotes_twitch_user(const char *broadcaster_id); /* con user:read:emotes */
 void emote_set_animate(gboolean on);
 void emote_set_provider(int p, gboolean on); /* 0 7TV, 1 BTTV, 2 FFZ */
 /* added: NULL en la primera carga del canal; en recargas, nombres nuevos separados por espacio */
@@ -81,6 +91,19 @@ void chat_relogin(void);
 void chat_notice(const char *t);
 void chat_rebuild_all(void);
 void chat_add_spec(const MsgSpec *s);
+
+/* ---- emotemenu.c ---- */
+void emote_menu_attach(GtkEntry *entry);
+void emote_menu_popup(void);
+
+/* ---- social.c: seguir y suscripción ---- */
+GtkWidget *social_widget(void);
+void social_set_channel(const char *login);
+void social_set_userstate(const char *badges, const char *badge_info);
+gboolean social_following(gint64 *since_us);
+gboolean social_known(void);
+gboolean social_subscribed(void);
+void social_on_change(void (*cb)(void));
 
 /* ---- video.c ---- */
 GtkWidget *video_new(GtkWindow *win);

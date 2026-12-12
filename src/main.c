@@ -47,6 +47,17 @@ static const char *CSS =
     ".chat-send { background: #9147ff; color: #fff; font-weight: 600; min-height: 30px; padding: 0 12px;"
     "  border-radius: 4px; box-shadow: none; }"
     ".chat-send:hover { background: #772ce8; }"
+    ".chat-send:disabled { background: #3a3a3d; color: #adadb8; }"
+    ".chat-entry.blocked { background: #1f1f23; color: #adadb8; }"
+    "button.follow { background: #9147ff; color: #fff; font-weight: 600; border-radius: 4px; box-shadow: none; padding: 2px 10px; }"
+    "button.follow:hover { background: #772ce8; }"
+    "button.following { background: #2f2f35; color: #efeff1; font-weight: 600; border-radius: 4px; box-shadow: none; padding: 2px 10px; }"
+    "button.following:hover { background: #53535f; }"
+    ".subchip { font-weight: 600; font-size: 9pt; padding: 2px 8px; border-radius: 4px; }"
+    ".subchip.sub { color: #bf94ff; background: rgba(145,71,255,.18); }"
+    ".subchip.nosub { color: #adadb8; background: #2f2f35; }"
+    ".emo-grid { background: transparent; } .emo-grid > child { padding: 3px; border-radius: 4px; }"
+    ".emo-grid > child:hover { background: rgba(83,83,95,.48); }"
     ".pts-pop > contents { padding: 6px; }"
     ".login { padding: 18px; } .login-code { font-size: 26pt; font-weight: 800; letter-spacing: 4px; color: #bf94ff; }"
     ".live-row { padding: 4px 6px; } .live-row .sub { font-size: 8.5pt; color: #adadb8; }"
@@ -77,6 +88,7 @@ void app_switch_channel(const char *ch) {
     g_key_file_set_string(cfg(), "app", "channel", c);
     cfg_save();
     video_play(c);
+    social_set_channel(c);
     if (!g_getenv("TWV_NOCHAT")) chat_join(c);
     points_start(c);
     g_free(c);

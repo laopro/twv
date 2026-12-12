@@ -1,6 +1,7 @@
 /* Chat de Twitch: IRC sobre websocket + GtkListView (solo dibuja lo visible). */
 #include "twv.h"
 #include <string.h>
+#include <stdlib.h>
 
 #define MAX_MSGS 300
 
@@ -13,6 +14,11 @@ static char *channel;
 static gboolean stick = TRUE, connecting;
 static guint scroll_idle, retry_id;
 static struct { char *name, *color, *badges; } me;
+/* modos del chat (ROOMSTATE): solo subs, solo seguidores (minutos, -1 = no), solo emotes, lento (s) */
+static struct { int subs, fol, emote, slow; } room = {0, -1, 0, 0};
+static gint64 slow_until;
+static guint slow_src;
+static GHashTable *chatters; /* nombre en minúsculas -> como se muestra, para autocompletar */
 
 /* ---------- lista ---------- */
 
@@ -131,12 +137,71 @@ static char *unescape(const char *v) {
     return g_string_free(s, FALSE);
 }
 
+static gboolean privileged(void) { /* a estos no les aplican los modos del chat */
+    const char *b = me.badges ? me.badges : "";
+    return strstr(b, "broadcaster/") || strstr(b, "moderator/") || strstr(b, "vip/") || strstr(b, "staff/") ||
+           strstr(b, "admin/") || strstr(b, "global_mod/");
+}
+
+/* NULL si puede escribir; si no, el motivo (como lo muestra twitch.tv) */
+static char *blocked_reason(void) {
+    if (!auth_can_send()) return g_strdup("Inicia sesión para escribir");
+    if (privileged()) return NULL;
+    if (room.subs && !social_subscribed()) return g_strdup("🔒 Chat solo para suscriptores");
+    if (room.fol >= 0) {
+        gint64 since;
+        if (!social_known()) return NULL; /* aún no sabemos: que decida Twitch */
+        if (!social_following(&since)) return g_strdup("🔒 Chat solo para seguidores — sigue al canal para escribir");
+        gint64 need = since + (gint64)room.fol * 60 * G_USEC_PER_SEC - g_get_real_time();
+        if (need > 0) {
+            int min = (int)(need / (60 * G_USEC_PER_SEC)) + 1;
+            return min >= 60 * 24 ? g_strdup_printf("🔒 Solo seguidores de hace %d días — podrás escribir en %d días", room.fol / 1440, min / 1440 + 1)
+                                  : g_strdup_printf("🔒 Solo seguidores — podrás escribir en %d min", min);
+        }
+    }
+    return NULL;
+}
+
 static void set_entry_state(void) {
     if (!entry) return;
-    gtk_editable_set_editable(GTK_EDITABLE(entry), auth_can_send());
-    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), auth_can_send()
-                                       ? "Enviar mensaje"
-                                       : "Inicia sesión para escribir");
+    char *why = blocked_reason();
+    gboolean ok = why == NULL;
+    gtk_editable_set_editable(GTK_EDITABLE(entry), ok);
+    if (ok) {
+        GString *ph = g_string_new("Enviar mensaje");
+        if (room.emote) g_string_append(ph, " · solo emotes");
+        if (room.slow && !privileged()) g_string_append_printf(ph, " · modo lento %d s", room.slow);
+        if (room.subs) g_string_append(ph, " · solo suscriptores");
+        else if (room.fol >= 0) g_string_append(ph, " · solo seguidores");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), ph->str);
+        g_string_free(ph, TRUE);
+        gtk_widget_remove_css_class(entry, "blocked");
+    } else {
+        gtk_editable_set_text(GTK_EDITABLE(entry), "");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), why);
+        gtk_widget_add_css_class(entry, "blocked");
+    }
+    if (send_btn) gtk_widget_set_sensitive(send_btn, ok && g_get_monotonic_time() >= slow_until);
+    g_free(why);
+}
+
+static gboolean gate_tick(gpointer _) {
+    if (room.fol > 0) set_entry_state(); /* cuenta regresiva de solo seguidores */
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean slow_tick(gpointer _) {
+    gint64 left = slow_until - g_get_monotonic_time();
+    if (left <= 0) {
+        gtk_button_set_label(GTK_BUTTON(send_btn), "Chat");
+        slow_src = 0;
+        set_entry_state();
+        return G_SOURCE_REMOVE;
+    }
+    char t[16];
+    g_snprintf(t, sizeof t, "%d", (int)(left / G_USEC_PER_SEC) + 1);
+    gtk_button_set_label(GTK_BUTTON(send_btn), t);
+    return G_SOURCE_CONTINUE;
 }
 
 static void mark_deleted(const char *key, const char *val) {
@@ -207,6 +272,10 @@ static void handle(char *line) {
         }
         s.text = t;
         s.highlight = mentions_me(t) && g_strcmp0(nick, auth.login) != 0;
+        if (s.name) {
+            if (g_hash_table_size(chatters) > 3000) g_hash_table_remove_all(chatters);
+            g_hash_table_replace(chatters, g_utf8_strdown(s.name, -1), g_strdup(s.name));
+        }
         GtkWidget *w = twv_msg_new(&s);
         g_object_set_data_full(G_OBJECT(w), "id", g_strdup(TAG("id")), g_free);
         g_object_set_data_full(G_OBJECT(w), "uid", g_strdup(TAG("user-id")), g_free);
@@ -225,11 +294,19 @@ static void handle(char *line) {
         else notice("Un moderador borró el chat");
     } else if (!strcmp(cmd, "ROOMSTATE")) {
         if (TAG("room-id")) emotes_channel(TAG("room-id"));
+        if (TAG("subs-only")) room.subs = atoi(TAG("subs-only"));
+        if (TAG("followers-only")) room.fol = atoi(TAG("followers-only"));
+        if (TAG("emote-only")) room.emote = atoi(TAG("emote-only"));
+        if (TAG("slow")) room.slow = atoi(TAG("slow"));
+        set_entry_state();
     } else if (!strcmp(cmd, "USERSTATE") || !strcmp(cmd, "GLOBALUSERSTATE")) {
         g_free(me.name); g_free(me.color); g_free(me.badges);
         me.name = g_strdup(TAG("display-name"));
         me.color = g_strdup(TAG("color"));
         me.badges = g_strdup(TAG("badges"));
+        if (!strcmp(cmd, "GLOBALUSERSTATE")) emotes_twitch_sets(TAG("emote-sets"));
+        else social_set_userstate(TAG("badges"), TAG("badge-info"));
+        set_entry_state();
     } else if (!strcmp(cmd, "RECONNECT")) {
         if (ws) soup_websocket_connection_close(ws, 1000, NULL);
     } else if (!strcmp(cmd, "JOIN") && nick && auth.login && !strcmp(nick, auth.login)) {
@@ -317,6 +394,9 @@ void chat_join(const char *ch) {
     channel = g_ascii_strdown(ch, -1);
     g_list_store_remove_all(store);
     set_stick(TRUE);
+    room.subs = room.emote = room.slow = 0;
+    room.fol = -1;
+    g_hash_table_remove_all(chatters);
     set_entry_state();
     if (ws && soup_websocket_connection_get_state(ws) == SOUP_WEBSOCKET_STATE_OPEN) {
         char *j = g_strdup_printf("JOIN #%s", channel);
@@ -342,6 +422,9 @@ static void on_send(GtkEntry *e, gpointer _) {
         auth_login(app_window(), G_CALLBACK(chat_relogin), NULL);
         return;
     }
+    char *why = blocked_reason();
+    if (why) { g_free(why); return; }
+    if (g_get_monotonic_time() < slow_until) return;
     const char *t = gtk_editable_get_text(GTK_EDITABLE(e));
     if (!*t || !channel) return;
     if (!auth_can_send()) {
@@ -361,6 +444,12 @@ static void on_send(GtkEntry *e, gpointer _) {
     g_free(line);
     g_free(body);
     gtk_editable_set_text(GTK_EDITABLE(e), "");
+    if (room.slow && !privileged()) { /* modo lento: el botón cuenta los segundos, como en twitch.tv */
+        slow_until = g_get_monotonic_time() + (gint64)room.slow * G_USEC_PER_SEC;
+        gtk_widget_set_sensitive(send_btn, FALSE);
+        slow_tick(NULL);
+        if (!slow_src) slow_src = g_timeout_add(250, slow_tick, NULL);
+    }
 }
 
 static gboolean entry_click(GtkGestureClick *g, int n, double x, double y, gpointer _) {
@@ -368,7 +457,68 @@ static gboolean entry_click(GtkGestureClick *g, int n, double x, double y, gpoin
     return FALSE;
 }
 
+/* ---------- Tab: completar emotes y nombres (como Chatterino); Tab otra vez pasa al siguiente ---------- */
+static struct { GPtrArray *cands; guint i; int start, len; char *after; } comp;
+
+static void cand_add(const char *name, const EmoteRef *e, gpointer pfx) {
+    char *k = g_utf8_strdown(name, -1);
+    if (g_str_has_prefix(k, pfx)) g_ptr_array_add(comp.cands, g_strdup(name));
+    g_free(k);
+}
+static int cand_cmp(gconstpointer a, gconstpointer b) {
+    return g_ascii_strcasecmp(*(char **)a, *(char **)b);
+}
+
+static gboolean on_entry_key(GtkEventControllerKey *k, guint kv, guint code, GdkModifierType st, gpointer _) {
+    if (kv != GDK_KEY_Tab && kv != GDK_KEY_ISO_Left_Tab) {
+        g_clear_pointer(&comp.after, g_free);
+        return FALSE;
+    }
+    GtkEditable *ed = GTK_EDITABLE(entry);
+    const char *text = gtk_editable_get_text(ed);
+    int pos = gtk_editable_get_position(ed);
+    gboolean back = kv == GDK_KEY_ISO_Left_Tab || (st & GDK_SHIFT_MASK);
+    if (comp.after && !strcmp(comp.after, text) && comp.cands && comp.cands->len) {
+        comp.i = (comp.i + (back ? comp.cands->len - 1 : 1)) % comp.cands->len; /* siguiente */
+    } else {
+        /* palabra antes del cursor */
+        const char *cur = g_utf8_offset_to_pointer(text, pos), *w = cur;
+        while (w > text && w[-1] != ' ') w--;
+        if (w == cur) return TRUE;
+        gboolean at = *w == '@';
+        char *raw = g_strndup(w + at, cur - w - at);
+        char *pfx = g_utf8_strdown(raw, -1);
+        g_free(raw);
+        if (comp.cands) g_ptr_array_unref(comp.cands);
+        comp.cands = g_ptr_array_new_with_free_func(g_free);
+        if (!at) for (int sc = 0; sc < 3; sc++) emotes_foreach(sc, cand_add, pfx);
+        GHashTableIter it;
+        gpointer key, val;
+        g_hash_table_iter_init(&it, chatters);
+        while (g_hash_table_iter_next(&it, &key, &val))
+            if (g_str_has_prefix(key, pfx)) g_ptr_array_add(comp.cands, at ? g_strconcat("@", val, NULL) : g_strdup(val));
+        g_free(pfx);
+        if (!comp.cands->len) return TRUE;
+        g_ptr_array_sort(comp.cands, cand_cmp);
+        comp.i = back ? comp.cands->len - 1 : 0;
+        comp.start = g_utf8_pointer_to_offset(text, w);
+        comp.len = pos - comp.start;
+    }
+    const char *c = comp.cands->pdata[comp.i];
+    gtk_editable_delete_text(ed, comp.start, comp.start + comp.len);
+    char *ins = g_strconcat(c, " ", NULL);
+    int p = comp.start;
+    gtk_editable_insert_text(ed, ins, -1, &p);
+    gtk_editable_set_position(ed, p);
+    comp.len = g_utf8_strlen(ins, -1);
+    g_free(ins);
+    g_free(comp.after);
+    comp.after = g_strdup(gtk_editable_get_text(ed));
+    return TRUE;
+}
+
 GtkWidget *chat_new(void) {
+    chatters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     store = g_list_store_new(GTK_TYPE_WIDGET);
     GtkListItemFactory *f = gtk_signal_list_item_factory_new();
     g_signal_connect(f, "bind", G_CALLBACK(bind), NULL);
@@ -409,7 +559,13 @@ GtkWidget *chat_new(void) {
     GtkGesture *ec = gtk_gesture_click_new();
     g_signal_connect(ec, "pressed", G_CALLBACK(entry_click), NULL);
     gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(ec));
-    set_entry_state();
+    GtkEventController *kc = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(kc, GTK_PHASE_CAPTURE);
+    g_signal_connect(kc, "key-pressed", G_CALLBACK(on_entry_key), NULL);
+    gtk_widget_add_controller(entry, kc);
+    emote_menu_attach(GTK_ENTRY(entry));
+    social_on_change(set_entry_state);
+    g_timeout_add_seconds(20, gate_tick, NULL);
 
     /* abajo, como en twitch.tv: puntos a la izquierda y botón "Chat" a la derecha */
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -422,6 +578,7 @@ GtkWidget *chat_new(void) {
     gtk_box_append(GTK_BOX(row), points_button());
     gtk_box_append(GTK_BOX(row), sp);
     gtk_box_append(GTK_BOX(row), send_btn);
+    set_entry_state();
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(box), ov);

@@ -774,6 +774,7 @@ GtkWidget *video_new(GtkWindow *win) {
     gtk_box_append(GTK_BOX(bar), view_lbl);
     gtk_box_append(GTK_BOX(bar), up_lbl);
     gtk_box_append(GTK_BOX(bar), sp);
+    gtk_box_append(GTK_BOX(bar), social_widget());
     gtk_box_append(GTK_BOX(bar), icon_btn("view-refresh-symbolic", "Reconectar / volver al directo (r)", G_CALLBACK(reconnect)));
     gtk_box_append(GTK_BOX(bar), icon_btn("view-restore-symbolic", "Picture-in-picture (p)", G_CALLBACK(pip_toggle)));
     gtk_box_append(GTK_BOX(bar), icon_btn("view-fullscreen-symbolic", "Pantalla completa (f)", G_CALLBACK(video_toggle_fullscreen)));
