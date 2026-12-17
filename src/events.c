@@ -455,7 +455,7 @@ void events_share_streak(void) {
     g_object_unref(jb);
     g_clear_pointer(&share_mid, g_free);
     gtk_widget_set_visible(streak_card, FALSE);
-    points_set_streak(-1, NULL, FALSE);
+    points_set_streak(-1, NULL, 0, FALSE);
 }
 
 static void share_clicked(GtkButton *b, gpointer _) { events_share_streak(); }
@@ -473,7 +473,8 @@ static void render_streak(JsonObject *ch) {
     /* mini resumen en el menú de puntos */
     g_free(share_mid);
     share_mid = m ? g_strdup(jstr(m, "id")) : NULL;
-    points_set_streak(any ? (int)jint(any, "value") : 0, jstr(jobj(jobj(ch, "self"), "watchStreakMilestone"), "state"), m != NULL);
+    JsonObject *wm = jobj(jobj(ch, "self"), "watchStreakMilestone");
+    points_set_streak(any ? (int)jint(any, "value") : 0, jstr(wm, "state"), (int)jint(wm, "watchStreakThreshold"), m != NULL);
     if (!m || !g_strcmp0(streak_hidden, jstr(m, "id"))) { gtk_widget_set_visible(streak_card, FALSE); return; }
     g_object_set_data_full(G_OBJECT(streak_card), "id", g_strdup(jstr(m, "id")), g_free);
     GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -552,7 +553,7 @@ static gboolean do_refresh(gpointer _) {
         "content{ text fragments{ text content{ __typename ... on Emote{ id } } } } sender{ displayName chatColor } } } } } "
         "activePredictionEvents{ ...P } lockedPredictionEvents{ ...P } resolvedPredictionEvents(first:1){ edges{ node{ ...P } } } "
         "%s } } } fragment P on PredictionEvent { " PRED " %s }",
-        me ? "self{ viewerMilestones{ id category value shareStatus } watchStreakMilestone{ state } communityPoints{ balance } }" : "",
+        me ? "self{ viewerMilestones{ id category value shareStatus } watchStreakMilestone{ state watchStreakThreshold } communityPoints{ balance } }" : "",
         me ? "self{ prediction{ points outcome{ id } } }" : "");
     JsonBuilder *jb = json_builder_new();
     json_builder_begin_object(jb);

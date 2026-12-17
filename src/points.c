@@ -287,15 +287,20 @@ static void on_destroy(GtkWidget *w, gpointer _) { points_kill_now(); }
 static GtkWidget *streak_row, *streak_lbl, *streak_sub, *streak_btn;
 
 /* n = directos seguidos (0 = sin racha); state: ACTIVE / SUSPENDED (en riesgo) */
-void points_set_streak(int n, const char *state, gboolean can_share) {
+void points_set_streak(int n, const char *state, int next, gboolean can_share) {
     if (!streak_row) return;
     gboolean risk = !g_strcmp0(state, "SUSPENDED");
     if (n <= 0 || (!risk && g_strcmp0(state, "ACTIVE"))) { gtk_widget_set_visible(streak_row, FALSE); return; }
     char *t = g_strdup_printf("🔥 Racha de %d %s", n, n == 1 ? "directo" : "directos");
     gtk_label_set_text(GTK_LABEL(streak_lbl), t);
     g_free(t);
-    gtk_label_set_text(GTK_LABEL(streak_sub), risk ? "⚠ En riesgo: te perdiste un directo. Mira un clip o el VOD para salvarla"
-                                                   : "Directos seguidos que viste en este canal");
+    char *sub;
+    if (risk) sub = g_strdup("⚠ En riesgo: te perdiste un directo. Mira un clip o el VOD para salvarla");
+    else if (next > n) sub = g_strdup_printf("Faltan %d %s para el próximo mensaje de racha (%d)", next - n,
+                                             next - n == 1 ? "directo" : "directos", next);
+    else sub = g_strdup("Directos seguidos que viste en este canal");
+    gtk_label_set_text(GTK_LABEL(streak_sub), sub);
+    g_free(sub);
     gtk_widget_set_visible(streak_btn, can_share);
     gtk_widget_set_sensitive(streak_btn, TRUE);
     gtk_widget_set_visible(streak_row, TRUE);

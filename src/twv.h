@@ -124,7 +124,7 @@ GtkWidget *points_new(void);
 GtkWidget *points_button(void); /* saldo compacto junto al chat; el detalle va en su ventanita */
 void points_start(const char *channel);
 void points_stop(void);
-void points_set_streak(int n, const char *state, gboolean can_share);
+void points_set_streak(int n, const char *state, int next, gboolean can_share);
 
 /* ---- media.c ---- */
 void media_init(GtkApplication *a);
