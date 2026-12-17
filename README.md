@@ -28,8 +28,11 @@ twv version
 twv CANAL      # sin canal: el último que viste
 ```
 
-Teclas: `q` calidad · `p` PiP · `f` pantalla completa · `m` silencio · `espacio` pausa ·
-`r` reconectar · ↑/↓ volumen. Doble clic en el video: pantalla completa.
+Teclas: `q` calidad · `p` PiP · `f` pantalla completa · `c` mostrar/ocultar chat (también en pantalla completa) ·
+`m` silencio · `espacio` pausa · `r` reconectar · ↑/↓ volumen. Doble clic en el video: pantalla completa.
+
+Arriba del chat, como en twitch.tv: mensaje fijado, encuestas (votar), predicciones (apostar puntos) y
+"compartir racha" cuando llegas a una racha de directos seguidos.
 
 Mientras se reproduce, la compu no se bloquea ni se suspende, y aparece como reproductor
 (MPRIS: teclas multimedia, widgets).

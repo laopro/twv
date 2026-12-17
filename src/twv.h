@@ -24,6 +24,7 @@ enum { AUTH_NONE, AUTH_HELIX, AUTH_OAUTH, HTTP_FRESH = 0x100 /* | modo: sin cach
 void http_json(const char *method, const char *url, int auth_mode, const char *form,
                JsonCb cb, gpointer ud);
 void http_bytes(const char *url, BytesCb cb, gpointer ud);
+void gql(const char *query, JsonNode *vars /* se adueña; o NULL */, JsonCb cb, gpointer ud);
 char *cfg_file(const char *name);
 GKeyFile *cfg(void);
 void cfg_save(void);
@@ -78,6 +79,7 @@ typedef struct {
     const char *color;       /* #rrggbb o NULL */
     const char *system;      /* texto de sistema (subs, etc.) o NULL */
     gboolean action, highlight, notice;
+    const char *kind;        /* clase CSS extra (literal estático), p. ej. "milestone" */
 } MsgSpec;
 GtkWidget *twv_msg_new(const MsgSpec *s);
 void twv_msg_set_deleted(TwvMsg *m);
@@ -105,6 +107,11 @@ gboolean social_known(void);
 gboolean social_subscribed(void);
 void social_on_change(void (*cb)(void));
 
+/* ---- events.c: fijados, encuestas, predicciones y racha (arriba del chat) ---- */
+GtkWidget *events_new(void);
+void events_set_channel(const char *login, const char *id);
+void events_refresh_soon(void);
+
 /* ---- video.c ---- */
 GtkWidget *video_new(GtkWindow *win);
 void video_play(const char *channel);
@@ -128,7 +135,8 @@ void video_set_paused(gboolean p);
 /* ---- main.c ---- */
 void app_switch_channel(const char *channel);
 GtkWindow *app_window(void);
-void app_set_chat_visible(gboolean v);
+void app_set_fullscreen(gboolean fs);
+void app_toggle_chat(void);
 
 /* hls.c — cliente HLS de Twitch (baja latencia) que alimenta a mpv sin streamlink */
 typedef struct Hls Hls;

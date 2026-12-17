@@ -326,6 +326,7 @@ static void add_message(TwvMsg *m, const char *text, const char *emotes) {
 }
 
 static void build(TwvMsg *m, const MsgSpec *s) {
+    if (s->kind) gtk_widget_add_css_class(GTK_WIDGET(m), s->kind);
     if (s->system) {
         int st = m->text->len;
         g_string_append(m->text, s->system);

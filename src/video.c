@@ -571,7 +571,7 @@ static void pip_toggle(void);
 void video_toggle_fullscreen(void) {
     if (pip_win) return;
     fullscreen = !fullscreen;
-    app_set_chat_visible(!fullscreen);
+    app_set_fullscreen(fullscreen);
     if (fullscreen) gtk_window_fullscreen(main_win);
     else gtk_window_unfullscreen(main_win);
 }
@@ -660,6 +660,7 @@ static gboolean on_key(GtkEventControllerKey *k, guint kv, guint code, GdkModifi
     switch (kv) {
     case GDK_KEY_f: case GDK_KEY_F11: video_toggle_fullscreen(); return TRUE;
     case GDK_KEY_p: pip_toggle(); return TRUE;
+    case GDK_KEY_c: app_toggle_chat(); return TRUE;
     case GDK_KEY_m: mute_toggle(); return TRUE;
     case GDK_KEY_space: case GDK_KEY_k: video_set_paused(!user_paused); return TRUE;
     case GDK_KEY_q:
@@ -777,6 +778,7 @@ GtkWidget *video_new(GtkWindow *win) {
     gtk_box_append(GTK_BOX(bar), social_widget());
     gtk_box_append(GTK_BOX(bar), icon_btn("view-refresh-symbolic", "Reconectar / volver al directo (r)", G_CALLBACK(reconnect)));
     gtk_box_append(GTK_BOX(bar), icon_btn("view-restore-symbolic", "Picture-in-picture (p)", G_CALLBACK(pip_toggle)));
+    gtk_box_append(GTK_BOX(bar), icon_btn("sidebar-show-right-symbolic", "Mostrar/ocultar chat (c)", G_CALLBACK(app_toggle_chat)));
     gtk_box_append(GTK_BOX(bar), icon_btn("view-fullscreen-symbolic", "Pantalla completa (f)", G_CALLBACK(video_toggle_fullscreen)));
 
     GtkEventController *kc = gtk_event_controller_key_new();

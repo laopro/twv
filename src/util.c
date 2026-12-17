@@ -80,6 +80,41 @@ void http_json(const char *method, const char *url, int mode, const char *form, 
     soup_session_send_and_read_async(http, m, G_PRIORITY_DEFAULT, NULL, req_done, r);
 }
 
+/* GQL de Twitch: con sesión usa el token (cliente TV), sin sesión el cliente web anónimo */
+void gql(const char *query, JsonNode *vars, JsonCb cb, gpointer ud) {
+    JsonBuilder *b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "query");
+    json_builder_add_string_value(b, query);
+    if (vars) {
+        json_builder_set_member_name(b, "variables");
+        json_builder_add_value(b, vars);
+    }
+    json_builder_end_object(b);
+    JsonGenerator *g = json_generator_new();
+    JsonNode *root = json_builder_get_root(b);
+    json_generator_set_root(g, root);
+    gsize n;
+    char *js = json_generator_to_data(g, &n);
+    json_node_unref(root);
+    g_object_unref(g);
+    g_object_unref(b);
+    SoupMessage *m = soup_message_new("POST", "https://gql.twitch.tv/gql");
+    SoupMessageHeaders *h = soup_message_get_request_headers(m);
+    if (auth.token) {
+        char *a = g_strconcat("OAuth ", auth.token, NULL);
+        soup_message_headers_replace(h, "Authorization", a);
+        soup_message_headers_replace(h, "Client-Id", TV_CLIENT_ID);
+        g_free(a);
+    } else soup_message_headers_replace(h, "Client-Id", "kimne78kx3ncx6brgo4mv6wki5h1ko");
+    GBytes *body = g_bytes_new_take(js, n);
+    soup_message_set_request_body_from_bytes(m, "application/json", body);
+    g_bytes_unref(body);
+    Req *r = g_new0(Req, 1);
+    r->msg = m; r->jcb = cb; r->ud = ud;
+    soup_session_send_and_read_async(http, m, G_PRIORITY_DEFAULT, NULL, req_done, r);
+}
+
 void http_bytes(const char *url, BytesCb cb, gpointer ud) {
     SoupMessage *m = soup_message_new("GET", url);
     if (!m) { cb(NULL, ud); return; }

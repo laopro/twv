@@ -31,6 +31,36 @@ static const char *CSS =
     "msg { color: #efeff1; font-size: 10.5pt; }"
     "msg.mention { background: rgba(145,71,255,.28); border-radius: 4px; }"
     "msg.system { border-left: 3px solid #9147ff; padding-left: 6px; }"
+    "msg.sub { background: rgba(145,71,255,.10); border-radius: 0 4px 4px 0; }"
+    "msg.milestone { border-left-color: #ffb31a; background: rgba(255,179,26,.08); border-radius: 0 4px 4px 0; }"
+    "msg.raid { border-left-color: #ff6b6b; } msg.announce { border-left-color: #00c8af; background: rgba(0,200,175,.08); }"
+    /* fijado / encuesta / predicción / racha (arriba del chat, como twitch.tv) */
+    ".events { padding: 6px 8px 0; background: #18181b; }"
+    ".ev-card { background: #1f1f23; border: 1px solid #2f2f35; border-radius: 6px; padding: 6px 8px; }"
+    ".ev-card.streak { border-color: rgba(255,179,26,.55); }"
+    ".ev-kind { font-size: 8pt; font-weight: 800; letter-spacing: .5px; color: #adadb8; }"
+    ".ev-timer { font-size: 8.5pt; color: #adadb8; font-feature-settings: 'tnum'; }"
+    ".ev-title { font-weight: 700; color: #efeff1; }"
+    ".ev-msg { font-size: 10pt; }"
+    ".ev-foot, .ev-num { font-size: 8.5pt; color: #adadb8; }"
+    ".ev-pct { font-weight: 700; font-feature-settings: 'tnum'; }"
+    "button.ev-x { min-height: 18px; min-width: 18px; padding: 0; background: none; box-shadow: none; color: #adadb8; }"
+    "button.ev-x:hover { color: #efeff1; }"
+    "button.ev-vote { padding: 4px 6px; background: #2f2f35; box-shadow: none; border-radius: 4px; }"
+    "button.ev-vote:hover { background: #3a3a3d; }"
+    ".ev-choice { padding: 2px 0; }"
+    "progressbar.ev-bar trough { min-height: 6px; background: #35353b; border-radius: 3px; }"
+    "progressbar.ev-bar progress { min-height: 6px; background: #9147ff; border-radius: 3px; }"
+    "progressbar.ev-bar.win progress { background: #00e676; }"
+    ".ev-outcome { padding: 3px 0; } .ev-outcome.lost { opacity: .5; }"
+    ".ev-outcome.blue .ev-oname, .ev-outcome.blue .ev-pct { color: #5c9dff; }"
+    ".ev-outcome.pink .ev-oname, .ev-outcome.pink .ev-pct { color: #f5009b; }"
+    ".ev-outcome.blue progressbar.ev-bar progress { background: #387aff; }"
+    ".ev-outcome.pink progressbar.ev-bar progress { background: #f5009b; }"
+    "button.ev-bet { min-height: 22px; padding: 0 10px; color: #fff; font-weight: 600; border-radius: 4px; box-shadow: none; }"
+    "button.ev-bet.blue { background: #387aff; } button.ev-bet.pink { background: #f5009b; }"
+    "button.ev-share { background: #ffb31a; color: #0e0e10; font-weight: 700; border-radius: 4px; box-shadow: none; padding: 2px 10px; }"
+    "button.ev-share:hover { background: #ffc54d; }"
     "msg.deleted { opacity: .35; }"
     ".more { background: #9147ff; color: white; border-radius: 14px; padding: 2px 12px; }"
     /* entrada y botones estilo twitch.tv */
@@ -65,9 +95,26 @@ static const char *CSS =
 
 GtkWindow *app_window(void) { return win; }
 
-void app_set_chat_visible(gboolean v) {
+/* chat visible: se recuerda aparte para ventana y pantalla completa (en pantalla completa queda a la derecha) */
+static gboolean is_fs;
+static gboolean chat_pref(void) {
+    GError *e = NULL;
+    gboolean v = g_key_file_get_boolean(cfg(), "app", is_fs ? "chat_fullscreen" : "chat", &e);
+    if (e) { g_error_free(e); return TRUE; }
+    return v;
+}
+
+void app_set_fullscreen(gboolean fs) {
+    is_fs = fs;
+    gtk_widget_set_visible(topbar, !fs);
+    gtk_widget_set_visible(right, chat_pref());
+}
+
+void app_toggle_chat(void) {
+    gboolean v = !gtk_widget_get_visible(right);
     gtk_widget_set_visible(right, v);
-    gtk_widget_set_visible(topbar, v);
+    g_key_file_set_boolean(cfg(), "app", is_fs ? "chat_fullscreen" : "chat", v);
+    cfg_save();
 }
 
 static void update_account(void) {
@@ -392,6 +439,7 @@ static void activate(GtkApplication *app, gpointer _) {
     gtk_widget_add_css_class(right, "chatbox");
     gtk_box_append(GTK_BOX(right), chat_new());
     gtk_widget_set_size_request(right, 300, -1);
+    gtk_widget_set_visible(right, chat_pref());
 
     paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_paned_set_start_child(GTK_PANED(paned), video_new(win));

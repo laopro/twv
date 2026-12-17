@@ -284,7 +284,27 @@ static void handle(char *line) {
     } else if (!strcmp(cmd, "USERNOTICE")) {
         MsgSpec s = {.system = TAG("system-msg"), .text = trail, .emotes_tag = TAG("emotes"),
                      .badges_tag = TAG("badges"), .name = TAG("display-name"), .color = TAG("color")};
+        char *sys = NULL;
+        const char *mid = TAG("msg-id");
+        if (!g_strcmp0(mid, "viewermilestone") && !g_strcmp0(TAG("msg-param-category"), "watch-streak")) {
+            /* racha de visualización, como la muestra twitch.tv */
+            int v = TAG("msg-param-value") ? atoi(TAG("msg-param-value")) : 0;
+            int pts = TAG("msg-param-copoReward") ? atoi(TAG("msg-param-copoReward")) : 0;
+            sys = pts > 0 ? g_strdup_printf("🔥 %s vio %d directos seguidos y ganó %d puntos", s.name ? s.name : nick, v, pts)
+                          : g_strdup_printf("🔥 %s vio %d directos seguidos", s.name ? s.name : nick, v);
+            s.system = sys;
+            s.kind = "milestone";
+            if (auth.login && !g_strcmp0(TAG("login"), auth.login)) events_refresh_soon();
+        } else if (!g_strcmp0(mid, "sub") || !g_strcmp0(mid, "resub") || !g_strcmp0(mid, "subgift") ||
+                   !g_strcmp0(mid, "submysterygift") || !g_strcmp0(mid, "giftpaidupgrade")) {
+            s.kind = "sub";
+        } else if (!g_strcmp0(mid, "raid")) {
+            s.kind = "raid";
+        } else if (!g_strcmp0(mid, "announcement")) {
+            s.kind = "announce";
+        }
         add(twv_msg_new(&s));
+        g_free(sys);
     } else if (!strcmp(cmd, "NOTICE")) {
         if (trail) notice(trail);
     } else if (!strcmp(cmd, "CLEARMSG")) {
@@ -293,7 +313,10 @@ static void handle(char *line) {
         if (TAG("target-user-id")) mark_deleted("uid", TAG("target-user-id"));
         else notice("Un moderador borró el chat");
     } else if (!strcmp(cmd, "ROOMSTATE")) {
-        if (TAG("room-id")) emotes_channel(TAG("room-id"));
+        if (TAG("room-id")) {
+            emotes_channel(TAG("room-id"));
+            events_set_channel(channel, TAG("room-id"));
+        }
         if (TAG("subs-only")) room.subs = atoi(TAG("subs-only"));
         if (TAG("followers-only")) room.fol = atoi(TAG("followers-only"));
         if (TAG("emote-only")) room.emote = atoi(TAG("emote-only"));
@@ -581,6 +604,7 @@ GtkWidget *chat_new(void) {
     set_entry_state();
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(box), events_new());
     gtk_box_append(GTK_BOX(box), ov);
     gtk_box_append(GTK_BOX(box), entry);
     gtk_box_append(GTK_BOX(box), row);
