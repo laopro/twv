@@ -93,6 +93,12 @@ void chat_relogin(void);
 void chat_notice(const char *t);
 void chat_rebuild_all(void);
 void chat_add_spec(const MsgSpec *s);
+void chat_set_my_color(const char *c);
+
+/* ---- identity.c: tu insignia y color en el chat ---- */
+GtkWidget *identity_button(void);
+void identity_refresh(void);
+void identity_set_color(const char *c);
 
 /* ---- emotemenu.c ---- */
 void emote_menu_attach(GtkEntry *entry);
@@ -112,6 +118,7 @@ GtkWidget *events_new(void);
 void events_set_channel(const char *login, const char *id);
 void events_refresh_soon(void);
 void events_share_streak(void);
+const char *events_channel_id(void);
 
 /* ---- video.c ---- */
 GtkWidget *video_new(GtkWindow *win);

@@ -393,14 +393,18 @@ static void render_pred(JsonObject *ch) {
     }
     if (can_bet) {
         GtkWidget *r = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-        gtk_box_append(GTK_BOX(r), label("Apostar", "ev-foot"));
+        GtkWidget *al = gtk_label_new("Apostar");
+        gtk_widget_add_css_class(al, "ev-foot");
+        gtk_box_append(GTK_BOX(r), al);
         double max = balance > 0 ? MIN(balance, 250000) : 250000;
         pred_amount = gtk_spin_button_new_with_range(1, max, 10);
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(pred_amount), keep > 0 ? MIN(keep, max) : MIN(100, max));
         gtk_box_append(GTK_BOX(r), pred_amount);
         if (balance >= 0) {
             char *b = short_num(balance), *t = g_strdup_printf("tienes %s", b);
-            gtk_box_append(GTK_BOX(r), label(t, "ev-foot"));
+            GtkWidget *tl = gtk_label_new(t);
+            gtk_widget_add_css_class(tl, "ev-foot");
+            gtk_box_append(GTK_BOX(r), tl);
             g_free(b);
             g_free(t);
         }
@@ -638,6 +642,8 @@ static void ps_connect(void) {
 }
 
 /* ---------- público ---------- */
+
+const char *events_channel_id(void) { return cid; }
 
 void events_set_channel(const char *lg, const char *id) {
     if (!id || !g_strcmp0(id, cid)) return;

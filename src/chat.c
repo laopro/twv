@@ -70,6 +70,9 @@ static void set_stick(gboolean v) {
 
 /* contenido creció (mensaje nuevo / emote cargado): seguir abajo */
 void chat_notice(const char *t) { notice(t); }
+void chat_set_my_color(const char *c) {
+    if (c && *c) { g_free(me.color); me.color = g_strdup(c); }
+}
 void chat_add_spec(const MsgSpec *s) { add(twv_msg_new(s)); }
 
 void chat_rebuild_all(void) {
@@ -166,7 +169,6 @@ static void set_entry_state(void) {
     if (!entry) return;
     char *why = blocked_reason();
     gboolean ok = why == NULL;
-    gtk_editable_set_editable(GTK_EDITABLE(entry), ok);
     if (ok) {
         GString *ph = g_string_new("Enviar mensaje");
         if (room.emote) g_string_append(ph, " · solo emotes");
@@ -176,8 +178,7 @@ static void set_entry_state(void) {
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), ph->str);
         g_string_free(ph, TRUE);
         gtk_widget_remove_css_class(entry, "blocked");
-    } else {
-        gtk_editable_set_text(GTK_EDITABLE(entry), "");
+    } else { /* se puede escribir igual; solo no se envía (como en twitch.tv) */
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), why);
         gtk_widget_add_css_class(entry, "blocked");
     }
@@ -327,6 +328,7 @@ static void handle(char *line) {
         me.name = g_strdup(TAG("display-name"));
         me.color = g_strdup(TAG("color"));
         me.badges = g_strdup(TAG("badges"));
+        identity_set_color(me.color);
         if (!strcmp(cmd, "GLOBALUSERSTATE")) emotes_twitch_sets(TAG("emote-sets"));
         else social_set_userstate(TAG("badges"), TAG("badge-info"));
         set_entry_state();
@@ -436,6 +438,7 @@ void chat_join(const char *ch) {
 /* reconecta con la sesión nueva tras iniciar sesión */
 void chat_relogin(void) {
     set_entry_state();
+    identity_refresh();
     if (ws) soup_websocket_connection_close(ws, 1000, NULL);
     else irc_connect();
 }
@@ -446,7 +449,12 @@ static void on_send(GtkEntry *e, gpointer _) {
         return;
     }
     char *why = blocked_reason();
-    if (why) { g_free(why); return; }
+    if (why) {
+        static gint64 last_warn;
+        if (g_get_monotonic_time() - last_warn > 3 * G_USEC_PER_SEC) { notice(why); last_warn = g_get_monotonic_time(); }
+        g_free(why);
+        return;
+    }
     if (g_get_monotonic_time() < slow_until) return;
     const char *t = gtk_editable_get_text(GTK_EDITABLE(e));
     if (!*t || !channel) return;
@@ -600,6 +608,7 @@ GtkWidget *chat_new(void) {
     g_signal_connect_swapped(send_btn, "clicked", G_CALLBACK(on_send), entry);
     gtk_box_append(GTK_BOX(row), points_button());
     gtk_box_append(GTK_BOX(row), sp);
+    gtk_box_append(GTK_BOX(row), identity_button());
     gtk_box_append(GTK_BOX(row), send_btn);
     set_entry_state();
 
