@@ -437,8 +437,10 @@ static void share_done(JsonNode *r, guint st, gpointer _) {
     events_refresh_soon();
 }
 
-static void share_clicked(GtkButton *b, gpointer _) {
-    const char *mid = g_object_get_data(G_OBJECT(streak_card), "id");
+static char *share_mid; /* hito que se puede compartir (o NULL) */
+
+void events_share_streak(void) {
+    const char *mid = share_mid;
     if (!mid || !cid) return;
     JsonBuilder *jb = json_builder_new();
     json_builder_begin_object(jb);
@@ -451,17 +453,27 @@ static void share_clicked(GtkButton *b, gpointer _) {
     gql("mutation($i:ShareViewerMilestoneInput!){ shareViewerMilestone(input:$i){ error{ code } } }",
         json_builder_get_root(jb), share_done, NULL);
     g_object_unref(jb);
-    gtk_widget_set_sensitive(GTK_WIDGET(b), FALSE);
+    g_clear_pointer(&share_mid, g_free);
+    gtk_widget_set_visible(streak_card, FALSE);
+    points_set_streak(-1, NULL, FALSE);
 }
+
+static void share_clicked(GtkButton *b, gpointer _) { events_share_streak(); }
 
 static void render_streak(JsonObject *ch) {
     clear(streak_card);
     JsonArray *a = jarr(jobj(ch, "self"), "viewerMilestones");
-    JsonObject *m = NULL;
+    JsonObject *m = NULL, *any = NULL;
     for (guint i = 0; a && i < json_array_get_length(a); i++) {
         JsonObject *o = json_array_get_object_element(a, i);
-        if (!g_strcmp0(jstr(o, "category"), "WATCH_STREAK") && !g_strcmp0(jstr(o, "shareStatus"), "CAN_SHARE")) m = o;
+        if (g_strcmp0(jstr(o, "category"), "WATCH_STREAK")) continue;
+        any = o;
+        if (!g_strcmp0(jstr(o, "shareStatus"), "CAN_SHARE")) m = o;
     }
+    /* mini resumen en el menú de puntos */
+    g_free(share_mid);
+    share_mid = m ? g_strdup(jstr(m, "id")) : NULL;
+    points_set_streak(any ? (int)jint(any, "value") : 0, jstr(jobj(jobj(ch, "self"), "watchStreakMilestone"), "state"), m != NULL);
     if (!m || !g_strcmp0(streak_hidden, jstr(m, "id"))) { gtk_widget_set_visible(streak_card, FALSE); return; }
     g_object_set_data_full(G_OBJECT(streak_card), "id", g_strdup(jstr(m, "id")), g_free);
     GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -540,7 +552,7 @@ static gboolean do_refresh(gpointer _) {
         "content{ text fragments{ text content{ __typename ... on Emote{ id } } } } sender{ displayName chatColor } } } } } "
         "activePredictionEvents{ ...P } lockedPredictionEvents{ ...P } resolvedPredictionEvents(first:1){ edges{ node{ ...P } } } "
         "%s } } } fragment P on PredictionEvent { " PRED " %s }",
-        me ? "self{ viewerMilestones{ id category value shareStatus } communityPoints{ balance } }" : "",
+        me ? "self{ viewerMilestones{ id category value shareStatus } watchStreakMilestone{ state } communityPoints{ balance } }" : "",
         me ? "self{ prediction{ points outcome{ id } } }" : "");
     JsonBuilder *jb = json_builder_new();
     json_builder_begin_object(jb);

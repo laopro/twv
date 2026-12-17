@@ -111,6 +111,7 @@ void social_on_change(void (*cb)(void));
 GtkWidget *events_new(void);
 void events_set_channel(const char *login, const char *id);
 void events_refresh_soon(void);
+void events_share_streak(void);
 
 /* ---- video.c ---- */
 GtkWidget *video_new(GtkWindow *win);
@@ -123,6 +124,7 @@ GtkWidget *points_new(void);
 GtkWidget *points_button(void); /* saldo compacto junto al chat; el detalle va en su ventanita */
 void points_start(const char *channel);
 void points_stop(void);
+void points_set_streak(int n, const char *state, gboolean can_share);
 
 /* ---- media.c ---- */
 void media_init(GtkApplication *a);

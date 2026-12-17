@@ -24,6 +24,8 @@ static const char *CSS =
     ".pbar block.filled { background: #9147ff; } .pbar block.empty { background: #35353b; }"
     ".pbar trough { min-height: 4px; } .pbar block { min-height: 4px; border-radius: 2px; }"
     ".pnext { font-size: 8pt; color: #adadb8; }"
+    ".pstreak { margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: rgba(255,179,26,.10); }"
+    ".pstreak-n { font-weight: 700; color: #ffb31a; }"
     ".feed { margin-top: 4px; } .feed-row { font-size: 9pt; } .feed-row .gain { color: #00e676; font-weight: bold; min-width: 34px; }"
     "listview.chat { background: #18181b; }"
     "listview.chat > row { padding: 3px 10px; background: none; }"

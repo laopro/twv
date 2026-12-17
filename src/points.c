@@ -284,6 +284,23 @@ static void login_clicked(GtkButton *b, gpointer _) {
 
 static void on_destroy(GtkWidget *w, gpointer _) { points_kill_now(); }
 
+static GtkWidget *streak_row, *streak_lbl, *streak_sub, *streak_btn;
+
+/* n = directos seguidos (0 = sin racha); state: ACTIVE / SUSPENDED (en riesgo) */
+void points_set_streak(int n, const char *state, gboolean can_share) {
+    if (!streak_row) return;
+    gboolean risk = !g_strcmp0(state, "SUSPENDED");
+    if (n <= 0 || (!risk && g_strcmp0(state, "ACTIVE"))) { gtk_widget_set_visible(streak_row, FALSE); return; }
+    char *t = g_strdup_printf("🔥 Racha de %d %s", n, n == 1 ? "directo" : "directos");
+    gtk_label_set_text(GTK_LABEL(streak_lbl), t);
+    g_free(t);
+    gtk_label_set_text(GTK_LABEL(streak_sub), risk ? "⚠ En riesgo: te perdiste un directo. Mira un clip o el VOD para salvarla"
+                                                   : "Directos seguidos que viste en este canal");
+    gtk_widget_set_visible(streak_btn, can_share);
+    gtk_widget_set_sensitive(streak_btn, TRUE);
+    gtk_widget_set_visible(streak_row, TRUE);
+}
+
 GtkWidget *points_new(void) {
     card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_add_css_class(card, "points");
@@ -320,6 +337,29 @@ GtkWidget *points_new(void) {
     gtk_widget_add_css_class(next_lbl, "pnext");
     gtk_label_set_xalign(GTK_LABEL(next_lbl), 0);
 
+    /* racha de visualización (la llena events.c) */
+    streak_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(streak_row, "pstreak");
+    GtkWidget *sv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(sv, TRUE);
+    streak_lbl = gtk_label_new("");
+    gtk_widget_add_css_class(streak_lbl, "pstreak-n");
+    gtk_label_set_xalign(GTK_LABEL(streak_lbl), 0);
+    streak_sub = gtk_label_new("");
+    gtk_widget_add_css_class(streak_sub, "pnext");
+    gtk_label_set_xalign(GTK_LABEL(streak_sub), 0);
+    gtk_label_set_wrap(GTK_LABEL(streak_sub), TRUE);
+    gtk_box_append(GTK_BOX(sv), streak_lbl);
+    gtk_box_append(GTK_BOX(sv), streak_sub);
+    streak_btn = gtk_button_new_with_label("Compartir");
+    gtk_widget_add_css_class(streak_btn, "ev-share");
+    gtk_widget_set_valign(streak_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(streak_btn, "Anunciar tu racha en el chat");
+    g_signal_connect(streak_btn, "clicked", G_CALLBACK(events_share_streak), NULL);
+    gtk_box_append(GTK_BOX(streak_row), sv);
+    gtk_box_append(GTK_BOX(streak_row), streak_btn);
+    gtk_widget_set_visible(streak_row, FALSE);
+
     feed = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_add_css_class(feed, "feed");
     gtk_widget_set_visible(feed, FALSE);
@@ -328,6 +368,7 @@ GtkWidget *points_new(void) {
     gtk_box_append(GTK_BOX(card), mid);
     gtk_box_append(GTK_BOX(card), bar);
     gtk_box_append(GTK_BOX(card), next_lbl);
+    gtk_box_append(GTK_BOX(card), streak_row);
     gtk_box_append(GTK_BOX(card), feed);
     g_signal_connect(card, "destroy", G_CALLBACK(on_destroy), NULL);
     g_timeout_add_seconds(1, tick, NULL);
