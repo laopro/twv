@@ -16,6 +16,9 @@ static guint ps_ping, ps_retry, refresh_src;
 static JsonNode *last; /* última respuesta, para redibujar tras ocultar/plegar */
 
 static void render(void);
+static guint tick_src;
+static gboolean timed; /* lo mostrado vence con el tiempo (resultado, encuesta terminada, fijado pagado) */
+static gboolean tick(gpointer _);
 static void ps_connect(void);
 
 /* ---------- utilidades ---------- */
@@ -136,6 +139,7 @@ static void render_pin(JsonObject *ch) {
         return;
     }
     g_object_set_data_full(G_OBJECT(pin_card), "id", g_strdup(jstr(n, "id")), g_free);
+    if (ends) timed = TRUE;
     JsonObject *by = jobj(n, "pinnedBy");
     char *t = g_strdup_printf("📌 Fijado por %s", by && jstr(by, "displayName") ? jstr(by, "displayName") : "un moderador");
     card_head(pin_card, t, NULL, NULL, G_CALLBACK(pin_close));
@@ -209,6 +213,7 @@ static void vote_clicked(GtkButton *b, gpointer _) {
 static void render_poll(JsonObject *u) {
     clear(poll_card);
     poll_timer = NULL;
+    poll_end_us = 0;
     JsonObject *p = jobj(u, "viewablePoll");
     const char *st = p ? jstr(p, "status") : NULL;
     gboolean active = !g_strcmp0(st, "ACTIVE");
@@ -218,6 +223,7 @@ static void render_poll(JsonObject *u) {
         return;
     }
     const char *id = jstr(p, "id");
+    if (!active) timed = TRUE;
     card_head(poll_card, "📊 ENCUESTA", &poll_timer, id, NULL);
     poll_end_us = active ? g_get_real_time() + jint(p, "remainingDurationMilliseconds") * 1000 : 0;
     gtk_box_append(GTK_BOX(poll_card), label(jstr(p, "title"), "ev-title"));
@@ -322,11 +328,13 @@ static void render_pred(JsonObject *ch) {
     int keep = pred_amount ? gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(pred_amount)) : 0;
     clear(pred_card);
     pred_timer = pred_amount = NULL;
+    pred_lock_us = 0;
     JsonObject *p = pick_prediction(ch);
     if (!p) { gtk_widget_set_visible(pred_card, FALSE); return; }
     const char *id = jstr(p, "id"), *st = jstr(p, "status");
     gboolean active = !g_strcmp0(st, "ACTIVE"), resolved = !g_strcmp0(st, "RESOLVED");
     gboolean canceled = st && g_str_has_prefix(st, "CANCEL");
+    if (resolved || canceled) timed = TRUE;
     card_head(pred_card, "🔮 PREDICCIÓN", &pred_timer, id, NULL);
     pred_lock_us = active ? iso_us(jstr(p, "createdAt")) + jint(p, "predictionWindowSeconds") * G_USEC_PER_SEC : 0;
     if (!active)
@@ -508,16 +516,19 @@ static void render(void) {
     JsonObject *ch = jobj(u, "channel");
     JsonObject *cp = jobj(jobj(ch, "self"), "communityPoints");
     if (cp && json_object_has_member(cp, "balance")) balance = jint(cp, "balance");
+    timed = FALSE;
     render_streak(ch);
     render_pin(ch);
     render_poll(u);
     render_pred(ch);
+    if ((poll_end_us || pred_lock_us) && !tick_src) { tick_src = g_timeout_add_seconds(1, tick, NULL); tick(NULL); }
     gtk_widget_set_visible(scroller, gtk_widget_get_visible(pin_card) || gtk_widget_get_visible(poll_card) ||
                                      gtk_widget_get_visible(pred_card) || gtk_widget_get_visible(streak_card));
 }
 
 static gboolean tick(gpointer _) {
     gint64 now = g_get_real_time();
+    if (!poll_end_us && !pred_lock_us) { tick_src = 0; return G_SOURCE_REMOVE; } /* sin cuenta regresiva */
     if (poll_timer && poll_end_us) {
         char *s = mmss(poll_end_us - now), *t = g_strdup_printf("· %s", s);
         gtk_label_set_text(GTK_LABEL(poll_timer), t);
@@ -538,9 +549,18 @@ static gboolean tick(gpointer _) {
 #define PRED "id title status createdAt endedAt predictionWindowSeconds winningOutcome{ id } " \
              "outcomes{ id title color totalPoints totalUsers }"
 
+static char *last_raw;
+
 static void got(JsonNode *r, guint st, gpointer id) {
     if (g_strcmp0(id, cid) || !r) { g_free(id); return; }
     g_free(id);
+    /* sin cambios (lo normal): no rehacer los widgets */
+    JsonObject *o = JSON_NODE_HOLDS_OBJECT(r) ? json_node_get_object(r) : NULL;
+    if (o) json_object_remove_member(o, "extensions");
+    char *raw = json_to_string(r, FALSE);
+    if (!g_strcmp0(raw, last_raw) && !timed) { g_free(raw); return; }
+    g_free(last_raw);
+    last_raw = raw;
     if (last) json_node_unref(last);
     last = json_node_copy(r);
     render();
@@ -658,6 +678,7 @@ void events_set_channel(const char *lg, const char *id) {
     g_free(login);
     login = g_strdup(lg);
     if (last) { json_node_unref(last); last = NULL; }
+    g_clear_pointer(&last_raw, g_free);
     render();
     do_refresh(NULL);
     if (ps) ps_listen();
@@ -684,7 +705,6 @@ GtkWidget *events_new(void) {
     gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroller), 340);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), box);
     gtk_widget_set_visible(scroller, FALSE);
-    g_timeout_add_seconds(1, tick, NULL);
     g_timeout_add_seconds(60, slow_refresh, NULL);
     return scroller;
 }

@@ -29,10 +29,12 @@ struct _TwvEmote {
     gint64 next_ms, drawn_ms;
 };
 
+static void anim_wake(void);
 static void emote_snapshot(GdkPaintable *p, GdkSnapshot *s, double w, double h) {
     TwvEmote *e = TWV_EMOTE(p);
     if (!e->tex) return;
     e->drawn_ms = g_get_monotonic_time() / 1000;
+    if (e->anim) anim_wake(); /* volvió a verse: reanudar la animación */
     gdk_paintable_snapshot(GDK_PAINTABLE(e->tex), s, w, h);
 }
 static int emote_iw(GdkPaintable *p) { return TWV_EMOTE(p)->w; }
@@ -113,14 +115,22 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 
 static gboolean anim_tick(gpointer _) {
     gint64 now = g_get_monotonic_time() / 1000;
+    gboolean seen = FALSE;
     for (guint i = 0; i < animated->len; i++) {
         TwvEmote *e = animated->pdata[i];
-        if (now < e->next_ms || now - e->drawn_ms > 400) continue; /* no toca o no se ve */
+        if (now - e->drawn_ms > 400) continue; /* no se ve */
+        seen = TRUE;
+        if (now < e->next_ms) continue;
         int d = e->wdec ? webp_next(e) : gif_next(e, now);
         if (d < 0) continue;
         e->next_ms = now - e->next_ms > 200 ? now + d : e->next_ms + d;
     }
+    if (!seen) { anim_timer = 0; return G_SOURCE_REMOVE; } /* nada animado a la vista: no despertar */
     return G_SOURCE_CONTINUE;
+}
+
+static void anim_wake(void) {
+    if (animate && !anim_timer && animated && animated->len) anim_timer = g_timeout_add(30, anim_tick, NULL);
 }
 
 void emote_set_animate(gboolean on) {

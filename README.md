@@ -32,7 +32,8 @@ Teclas: `q` calidad · `p` PiP · `f` pantalla completa · `c` mostrar/ocultar c
 `m` silencio · `espacio` pausa · `r` reconectar · ↑/↓ volumen. Doble clic en el video: pantalla completa.
 
 Arriba del chat, como en twitch.tv: mensaje fijado, encuestas (votar), predicciones (apostar puntos) y
-"compartir racha" cuando llegas a una racha de directos seguidos.
+"compartir racha" cuando llegas a una racha de directos seguidos. Abajo del chat, tu nombre abre tu identidad
+(insignia global o del canal y color del nombre), y el botón de puntos muestra tu racha y cuánto falta para el próximo mensaje.
 
 Mientras se reproduce, la compu no se bloquea ni se suspende, y aparece como reproductor
 (MPRIS: teclas multimedia, widgets).
