@@ -64,6 +64,7 @@ gboolean badge_info(const char *set, const char *ver, char **url, char **title, 
 void emotes_twitch_sets(const char *emote_sets);   /* GLOBALUSERSTATE */
 void emotes_twitch_user(const char *broadcaster_id); /* con user:read:emotes */
 void emote_set_animate(gboolean on);
+void emotes_reload(void); /* recarga manual (botón) */
 void emote_set_provider(int p, gboolean on); /* 0 7TV, 1 BTTV, 2 FFZ */
 /* added: NULL en la primera carga del canal; en recargas, nombres nuevos separados por espacio */
 void emotes_on_loaded(void (*cb)(int n7tv, int nbttv, int nffz, const char *added));

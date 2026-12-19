@@ -433,10 +433,13 @@ static void seventv_list(GHashTable *t, JsonArray *a, int prio) {
 /* Carga de emotes del canal. Las recargas arman una tabla nueva y solo la cambian si todo llegó bien,
  * así nunca se pierden emotes por un fallo de red. ud de los callbacks: NULL = globales,
  * si no GUINT_TO_POINTER(generación) para descartar respuestas de un canal o recarga anterior. */
-static struct { GHashTable *t; guint gen; int pending, count[3]; gboolean ok, refresh; } ld;
+static struct { GHashTable *t; guint gen; int pending, count[3]; gboolean ok, refresh, manual; } ld;
+static gboolean manual_next;
 static void (*loaded_cb)(int n7, int nb, int nf, const char *added);
 void emotes_on_loaded(void (*cb)(int, int, int, const char *)) { loaded_cb = cb; }
 
+static char *ffz_sig;
+static char *ffz_signature(JsonNode *r);
 static char *stv_set, *stv_user; /* ids de 7TV del canal, para escuchar sus cambios */
 static void ev_connect(void);
 
@@ -448,7 +451,11 @@ static void ld_done(void) {
     GHashTable *t = ld.t;
     ld.t = NULL;
     if (!ld.refresh && g_getenv("TWV_TEST_DROP")) g_hash_table_remove(t, g_getenv("TWV_TEST_DROP"));
-    if (!ld.ok && ld.refresh) { g_hash_table_destroy(t); return; } /* se queda la tabla actual */
+    if (!ld.ok && ld.refresh) { /* se queda la tabla actual */
+        g_hash_table_destroy(t);
+        if (ld.manual) chat_notice("No se pudieron recargar los emotes (¿sin internet?)");
+        return;
+    }
     GString *added = NULL;
     gboolean changed = !ld.refresh;
     if (ld.refresh) {
@@ -469,7 +476,11 @@ static void ld_done(void) {
         if (chan) g_hash_table_destroy(chan);
         chan = t;
         if (loaded_cb) loaded_cb(ld.count[0], ld.count[1], ld.count[2], added ? added->str : NULL);
-    } else g_hash_table_destroy(t);
+    } else {
+        g_hash_table_destroy(t);
+        if (ld.manual) chat_notice("Emotes al día: no hay cambios");
+    }
+    if (ld.manual && changed && added && !added->len) chat_notice("Emotes recargados");
     if (added) g_string_free(added, TRUE);
     ev_connect();
 }
@@ -552,6 +563,8 @@ static void on_ffz(JsonNode *r, guint st, gpointer ud) {
     else if (r && JSON_NODE_HOLDS_ARRAY(r) && st == 200) {
         ffz_list(ld.t, json_node_get_array(r), 28);
         ld.count[2] = json_array_get_length(json_node_get_array(r));
+        g_free(ffz_sig);
+        ffz_sig = ffz_signature(r);
     }
     ld_done();
 }
@@ -564,15 +577,20 @@ static void chan_fetch(gboolean refresh) {
     ld.pending = 3;
     ld.ok = TRUE;
     ld.refresh = refresh;
+    ld.manual = manual_next;
+    manual_next = FALSE;
     ld.count[0] = ld.count[1] = ld.count[2] = 0;
     gpointer g = GUINT_TO_POINTER(ld.gen);
     int mode = AUTH_NONE | (refresh ? HTTP_FRESH : 0);
+    /* en recargas, ?t= salta la caché de Cloudflare/BTTV (si no, devuelven datos de hasta 5 min atrás) */
+    char bust[32] = "";
+    if (refresh) g_snprintf(bust, sizeof bust, "?t=%" G_GINT64_FORMAT, g_get_real_time() / 1000);
     char *u;
-    u = g_strdup_printf("https://7tv.io/v3/users/twitch/%s", chan_room);
+    u = g_strdup_printf("https://7tv.io/v3/users/twitch/%s%s", chan_room, bust);
     http_json("GET", u, mode, NULL, on_7tv, g); g_free(u);
-    u = g_strdup_printf("https://api.betterttv.net/3/cached/users/twitch/%s", chan_room);
+    u = g_strdup_printf("https://api.betterttv.net/3/cached/users/twitch/%s%s", chan_room, bust);
     http_json("GET", u, mode, NULL, on_bttv, g); g_free(u);
-    u = g_strdup_printf("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/%s", chan_room);
+    u = g_strdup_printf("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/%s%s", chan_room, bust);
     http_json("GET", u, mode, NULL, on_ffz, g); g_free(u);
 }
 
@@ -595,6 +613,102 @@ static void refresh_soon(guint ms) {
 static gboolean poll_tick(gpointer _) {
     if (!refresh_src) refresh_soon(10);
     return G_SOURCE_CONTINUE;
+}
+
+void emotes_reload(void) {
+    if (!chan_room) return;
+    manual_next = TRUE;
+    refresh_soon(10);
+}
+
+/* FFZ no avisa en vivo (Chatterino tampoco): se revisa su lista (chica) cada 90 s y, si cambió, se recarga todo */
+static char *ffz_signature(JsonNode *r) {
+    if (!r || !JSON_NODE_HOLDS_ARRAY(r)) return NULL;
+    JsonArray *a = json_node_get_array(r);
+    GPtrArray *c = g_ptr_array_new();
+    for (guint i = 0; i < json_array_get_length(a); i++) {
+        const char *k = jstr(json_array_get_object_element(a, i), "code");
+        if (k) g_ptr_array_add(c, (gpointer)k);
+    }
+    g_ptr_array_sort_values(c, (GCompareFunc)g_strcmp0);
+    GString *s = g_string_new(NULL);
+    for (guint i = 0; i < c->len; i++) { g_string_append(s, c->pdata[i]); g_string_append_c(s, ' '); }
+    g_ptr_array_free(c, TRUE);
+    return g_string_free(s, FALSE);
+}
+static void ffz_checked(JsonNode *r, guint st, gpointer room) {
+    if (!g_strcmp0(room, chan_room) && st == 200) {
+        char *sig = ffz_signature(r);
+        if (g_getenv("TWV_DEBUG")) g_printerr("[twv] FFZ revisado: %s\n", sig && ffz_sig && strcmp(sig, ffz_sig) ? "cambió" : "igual");
+        if (sig && ffz_sig && strcmp(sig, ffz_sig) && !refresh_src) refresh_soon(10);
+        g_free(sig);
+    }
+    g_free(room);
+}
+static gboolean ffz_tick(gpointer _) {
+    if (!chan_room || !ffz_sig || !prov_on[2]) return G_SOURCE_CONTINUE;
+    char *u = g_strdup_printf("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/%s?t=%" G_GINT64_FORMAT,
+                              chan_room, g_get_real_time() / 1000);
+    http_json("GET", u, AUTH_NONE | HTTP_FRESH, NULL, ffz_checked, g_strdup(chan_room));
+    g_free(u);
+    return G_SOURCE_CONTINUE;
+}
+
+/* BTTV avisa al instante por su socket (como en Chatterino) */
+static SoupWebsocketConnection *bt;
+static gboolean bt_connecting;
+static char *bt_room;
+static guint bt_retry;
+static void bt_connect(void);
+static gboolean bt_retry_cb(gpointer _) { bt_retry = 0; bt_connect(); return G_SOURCE_REMOVE; }
+static void bt_send_room(const char *what, const char *room) {
+    if (!bt || !room || soup_websocket_connection_get_state(bt) != SOUP_WEBSOCKET_STATE_OPEN) return;
+    char *j = g_strdup_printf("{\"name\":\"%s\",\"data\":{\"name\":\"twitch:%s\"}}", what, room);
+    soup_websocket_connection_send_text(bt, j);
+    g_free(j);
+}
+static void bt_message(SoupWebsocketConnection *c, int type, GBytes *b, gpointer _) {
+    gsize n;
+    const char *d = g_bytes_get_data(b, &n);
+    if (g_strstr_len(d, n, "\"emote_")) {
+        if (g_getenv("TWV_DEBUG")) g_printerr("[twv] BTTV: %.160s\n", d);
+        refresh_soon(1500);
+    }
+}
+static void bt_closed(SoupWebsocketConnection *c, gpointer _) {
+    if (c != bt) return;
+    g_clear_object(&bt);
+    g_clear_pointer(&bt_room, g_free);
+    if (chan_room && !bt_retry) bt_retry = g_timeout_add_seconds(20, bt_retry_cb, NULL);
+}
+static void bt_ready(GObject *src, GAsyncResult *res, gpointer _) {
+    bt_connecting = FALSE;
+    SoupWebsocketConnection *c = soup_session_websocket_connect_finish(SOUP_SESSION(src), res, NULL);
+    if (!c) { if (!bt_retry) bt_retry = g_timeout_add_seconds(60, bt_retry_cb, NULL); return; }
+    bt = c;
+    soup_websocket_connection_set_keepalive_interval(bt, 60);
+    g_signal_connect(bt, "message", G_CALLBACK(bt_message), NULL);
+    g_signal_connect(bt, "closed", G_CALLBACK(bt_closed), NULL);
+    bt_room = g_strdup(chan_room);
+    bt_send_room("join_channel", bt_room);
+    if (g_getenv("TWV_DEBUG")) g_printerr("[twv] BTTV socket: escuchando %s\n", bt_room);
+}
+static void bt_connect(void) {
+    if (!chan_room || !prov_on[1]) return;
+    if (bt) {
+        if (g_strcmp0(bt_room, chan_room)) {
+            bt_send_room("part_channel", bt_room);
+            g_free(bt_room);
+            bt_room = g_strdup(chan_room);
+            bt_send_room("join_channel", bt_room);
+        }
+        return;
+    }
+    if (bt_connecting) return;
+    bt_connecting = TRUE;
+    SoupMessage *m = soup_message_new("GET", "wss://sockets.betterttv.net/ws");
+    soup_session_websocket_connect_async(http, m, NULL, NULL, G_PRIORITY_DEFAULT, NULL, bt_ready, NULL);
+    g_object_unref(m);
 }
 
 static void ev_sub(const char *type, const char *id) {
@@ -634,8 +748,34 @@ static void ev_message(SoupWebsocketConnection *c, int type, GBytes *msg, gpoint
             ev_sub("emote_set.update", stv_set);
             ev_sub("user.update", stv_user);
         } else if (op == 0) { /* dispatch: algo cambió en el set o en el usuario */
-            if (g_getenv("TWV_DEBUG")) g_printerr("[twv] 7TV: cambio de emotes, recargando\n");
-            refresh_soon(1500);
+            if (g_getenv("TWV_DEBUG")) g_printerr("[twv] 7TV: cambio de emotes\n");
+            /* aplicar el cambio al instante con lo que trae el aviso (como Chatterino7) */
+            JsonObject *body = jobj(jobj(o, "d"), "body");
+            gboolean applied = FALSE;
+            GString *added = g_string_new(NULL);
+            if (chan && body && !g_strcmp0(jstr(jobj(o, "d"), "type"), "emote_set.update")) {
+                const char *keys[] = {"pulled", "updated", "pushed"};
+                for (int k = 0; k < 3; k++) {
+                    JsonArray *a = jarr(body, keys[k]);
+                    for (guint i = 0; a && i < json_array_get_length(a); i++) {
+                        JsonObject *ch = json_array_get_object_element(a, i);
+                        if (g_strcmp0(jstr(ch, "key"), "emotes")) continue;
+                        JsonObject *ov = jobj(ch, "old_value"), *nv = jobj(ch, "value");
+                        if (ov && jstr(ov, "name")) { g_hash_table_remove(chan, jstr(ov, "name")); applied = TRUE; }
+                        if (nv && jobj(nv, "data")) {
+                            JsonArray *one = json_array_new();
+                            json_array_add_object_element(one, json_object_ref(nv));
+                            seventv_list(chan, one, 30);
+                            json_array_unref(one);
+                            if (jstr(nv, "name")) g_string_append_printf(added, "%s%s", added->len ? " " : "", jstr(nv, "name"));
+                            applied = TRUE;
+                        }
+                    }
+                }
+            }
+            if (applied && loaded_cb) loaded_cb(ld.count[0], ld.count[1], ld.count[2], added->str);
+            g_string_free(added, TRUE);
+            refresh_soon(applied ? 8000 : 1500); /* y confirmar con la lista completa */
         } else if (op == 4) { /* el servidor pide reconectar */
             ev_close();
             ev_retry_src = g_timeout_add_seconds(2, ev_retry, NULL);
@@ -668,6 +808,8 @@ static void ev_ready(GObject *src, GAsyncResult *res, gpointer room) {
 }
 
 static void ev_connect(void) {
+    bt_connect();
+    if (!poll_src) g_timeout_add_seconds(90, ffz_tick, NULL);
     if (!poll_src) poll_src = g_timeout_add_seconds(g_getenv("TWV_TEST_POLL") ? atoi(g_getenv("TWV_TEST_POLL")) : 300, poll_tick, NULL);
     if (!stv_set) { ev_close(); return; }      /* el canal no usa 7TV */
     if (ev && !g_strcmp0(ev_for, stv_set)) return; /* ya escuchando este set */
@@ -742,6 +884,7 @@ void emotes_channel(const char *room) {
     g_clear_pointer(&stv_set, g_free);
     g_clear_pointer(&stv_user, g_free);
     if (refresh_src) { g_source_remove(refresh_src); refresh_src = 0; }
+    g_clear_pointer(&ffz_sig, g_free);
     if (chan) { g_hash_table_destroy(chan); chan = NULL; }
     if (bchan) g_hash_table_destroy(bchan);
     bchan = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);

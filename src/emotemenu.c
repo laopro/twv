@@ -178,7 +178,15 @@ void emote_menu_attach(GtkEntry *entry) {
     GtkWidget *sw = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(sw), GTK_STACK(stack));
     gtk_widget_set_halign(sw, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(box), search);
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_hexpand(search, TRUE);
+    GtkWidget *rl = gtk_button_new_from_icon_name("view-refresh-symbolic");
+    gtk_widget_add_css_class(rl, "flat");
+    gtk_widget_set_tooltip_text(rl, "Recargar emotes del canal (se actualizan solos; esto es por si acaso)");
+    g_signal_connect(rl, "clicked", G_CALLBACK(emotes_reload), NULL);
+    gtk_box_append(GTK_BOX(top), search);
+    gtk_box_append(GTK_BOX(top), rl);
+    gtk_box_append(GTK_BOX(box), top);
     gtk_box_append(GTK_BOX(box), sw);
     gtk_box_append(GTK_BOX(box), stack);
     gtk_popover_set_child(GTK_POPOVER(pop), box);
